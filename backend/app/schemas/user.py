@@ -17,3 +17,11 @@ class UserResponse(BaseModel):
     created_at: datetime
 
     model_config = ConfigDict(from_attributes=True)
+
+class UserListResponse(BaseModel):
+    items: list[UserResponse]
+    page: int
+    limit: int
+    total: int
+    total_pages: int
+    

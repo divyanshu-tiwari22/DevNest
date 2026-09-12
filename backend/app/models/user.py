@@ -2,6 +2,7 @@ from datetime import datetime
 
 from sqlalchemy import DateTime, String
 from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy import Index
 
 from app.db.session import Base
 
@@ -30,4 +31,15 @@ class User(Base):
         DateTime, 
         default=datetime.utcnow,
         nullable= False
+    )
+
+    __table_args__ = (
+        Index(
+            "idx_users_username_trgm",
+            "username",
+            postgresql_using = "gin",
+            postgresql_ops = {
+                "username": "gin_trgm_ops"
+            },
+        ),
     )

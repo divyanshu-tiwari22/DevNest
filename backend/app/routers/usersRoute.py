@@ -6,7 +6,8 @@ from app.db.session import get_db
 from app.schemas.user import (
     UserCreate,
     UserResponse,
-    UserUpdate
+    UserUpdate,
+    UserListResponse
 )
 from app.services.user_service import (
     create_user,
@@ -58,12 +59,52 @@ def create_user_endpoint(
 
 @router.get(
     "/",
-    response_model=list[UserResponse],
+    response_model=UserListResponse,
 )
 def get_users_endpoint(
+    page: int = 1,
+    limit: int = 20,
+    search: str | None = None,
+    sort_by: str = "id",
+    order: str = "asc",
     db: Session = Depends(get_db),
 ):
-    return get_users(db)
+    if page < 1:
+        raise HTTPException(
+            status_code = 400,
+            detail = "Page must be greater that or equal to 1"
+        )
+
+    if limit < 1 or limit > 100:
+        raise HTTPException(
+            status_code = 400,
+            detail = "Limit must be between 1 and 100"
+        )
+
+    if order not in {"asc", "desc"}:
+        raise HTTPException(
+            status_code = 400,
+            detail = "Order must be 'asc' or 'desc'"
+        )
+
+    users, total = get_users(
+        db = db,
+        page = page,
+        limit = limit,
+        search = search,
+        sort_by = sort_by,
+        order = order
+    )
+
+    total_pages = (total + limit-1) // limit
+
+    return {
+        "items": users,
+        "page": page,
+        "limit": limit,
+        "total": total,
+        "total_pages": total_pages
+    }
 
 @router.get(
     "/{user_id}",
