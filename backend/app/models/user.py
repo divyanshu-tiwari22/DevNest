@@ -27,6 +27,11 @@ class User(Base):
         nullable=False
     )
 
+    password_hash: Mapped[str] = mapped_column(
+        String(255),
+        nullable = False,
+    )
+
     created_at: Mapped[datetime] = mapped_column(
         DateTime, 
         default=datetime.utcnow,
@@ -42,4 +47,8 @@ class User(Base):
                 "username": "gin_trgm_ops"
             },
         ),
+        Index(
+            "idx_users_created_at",
+            "created_at"
+        )
     )

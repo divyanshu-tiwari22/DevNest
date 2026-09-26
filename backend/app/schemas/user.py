@@ -5,6 +5,7 @@ from pydantic import BaseModel, ConfigDict, EmailStr
 class UserCreate(BaseModel):
     email: EmailStr
     username: str
+    password: str
 
 class UserUpdate(BaseModel):
     email: EmailStr | None = None
