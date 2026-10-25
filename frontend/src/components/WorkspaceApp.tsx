@@ -33,7 +33,6 @@ import {
   LogOutIcon,
   RefreshIcon,
   ChevronDownIcon,
-  ChevronRightIcon,
   PriorityIcon,
   TaskIcon,
   BugIcon,
@@ -404,21 +403,10 @@ export const WorkspaceApp: React.FC<WorkspaceAppProps> = ({
             </div>
             <button className="ws-nav-dropdown" onClick={() => setActiveView('inbox')}>
               <span>Inbox</span>
-              {inbox.filter((i) => i.status === 'unread').length > 0 && (
-                <span className="ws-menu-badge red" style={{ marginLeft: '4px' }}>
-                  {inbox.filter((i) => i.status === 'unread').length}
-                </span>
-              )}
             </button>
             <button className="ws-nav-dropdown" onClick={() => setActiveView('reports')}>
               <span>Analytics</span>
               <ChevronDownIcon size={12} />
-            </button>
-
-            {/* Blue "+ Create" Button */}
-            <button className="ws-btn-create" onClick={() => setShowCreateModal(true)}>
-              <PlusIcon size={14} />
-              <span>Create</span>
             </button>
           </div>
         </div>
@@ -431,13 +419,7 @@ export const WorkspaceApp: React.FC<WorkspaceAppProps> = ({
             title={`Backend: ${online ? 'Connected' : 'Simulation'} | Cache Mode: ${cacheMode} | Last: ${dashboard.cache_hit ? 'HIT' : 'MISS'}`}
           >
             <span className={`ws-cache-dot ${online && dashboard.cache_hit ? '' : 'miss'}`} />
-            <span>{online ? (dashboard.cache_hit ? 'Redis HIT' : 'Cache MISS') : 'Offline Mode'}</span>
-            <button className="ws-btn-top-action" onClick={onTestCacheHit} title="Test cache read">
-              Test
-            </button>
-            <button className="ws-btn-top-action" onClick={onInvalidateCache} title="Invalidate keys">
-              Purge
-            </button>
+            <span>{online ? (dashboard.cache_hit ? 'Redis HIT' : 'Cache MISS') : 'Offline'}</span>
           </div>
 
           {/* Search Input */}
@@ -635,7 +617,6 @@ export const WorkspaceApp: React.FC<WorkspaceAppProps> = ({
                 >
                   <BoardIcon size={16} />
                   <span>Kanban Board</span>
-                  <span className="ws-menu-badge">{kanbanItems.length}</span>
                 </button>
 
                 <button
@@ -644,11 +625,6 @@ export const WorkspaceApp: React.FC<WorkspaceAppProps> = ({
                 >
                   <InboxIcon size={16} />
                   <span>Attention Inbox</span>
-                  {inbox.filter((i) => i.status === 'unread').length > 0 && (
-                    <span className="ws-menu-badge red">
-                      {inbox.filter((i) => i.status === 'unread').length}
-                    </span>
-                  )}
                 </button>
 
                 <button
@@ -657,7 +633,6 @@ export const WorkspaceApp: React.FC<WorkspaceAppProps> = ({
                 >
                   <TaskIcon size={16} />
                   <span>Backlog & Issues</span>
-                  <span className="ws-menu-badge">{issues.length}</span>
                 </button>
 
                 <div className="ws-sidebar-section-label" style={{ marginTop: '16px' }}>Development</div>
@@ -668,7 +643,6 @@ export const WorkspaceApp: React.FC<WorkspaceAppProps> = ({
                 >
                   <CodeIcon size={16} />
                   <span>Code & PRs</span>
-                  <span className="ws-menu-badge">{prs.length}</span>
                 </button>
 
                 <button
@@ -695,7 +669,6 @@ export const WorkspaceApp: React.FC<WorkspaceAppProps> = ({
                 >
                   <WorkerIcon size={16} />
                   <span>Worker Queue</span>
-                  <span className="ws-menu-badge">{jobs.length}</span>
                 </button>
 
                 <button
@@ -708,22 +681,6 @@ export const WorkspaceApp: React.FC<WorkspaceAppProps> = ({
               </div>
             </>
           )}
-
-          {/* Sidebar Collapse Toggle */}
-          <button
-            className="ws-sidebar-toggle-btn"
-            onClick={() => setSidebarCollapsed(!sidebarCollapsed)}
-            title={sidebarCollapsed ? 'Unfold sidebar' : 'Fold sidebar'}
-          >
-            {sidebarCollapsed ? (
-              <ChevronRightIcon size={16} />
-            ) : (
-              <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                <ChevronRightIcon size={16} style={{ transform: 'rotate(180deg)' }} />
-                <span>Fold menu</span>
-              </div>
-            )}
-          </button>
         </aside>
 
         {/* ==================== 3. MAIN WORKSPACE CONTENT ==================== */}
@@ -1698,6 +1655,24 @@ export const WorkspaceApp: React.FC<WorkspaceAppProps> = ({
                       <div style={{ fontSize: '12px', color: '#475569', marginTop: '2px' }}>{n.message}</div>
                     </div>
                   ))}
+                </div>
+              </div>
+
+              {/* Cache & Telemetry Management */}
+              <div className="ws-panel-card" style={{ marginTop: '20px' }}>
+                <h3 className="ws-panel-title" style={{ marginBottom: '10px' }}>
+                  Redis Cache & Telemetry Controls
+                </h3>
+                <p style={{ fontSize: '13px', color: 'var(--text-secondary)', marginBottom: '16px' }}>
+                  Backend mode: <strong>{online ? 'Connected' : 'Simulation'}</strong> • Cache mode: <strong>{cacheMode}</strong> • Last read status: <strong>{dashboard.cache_hit ? 'HIT' : 'MISS'}</strong>
+                </p>
+                <div style={{ display: 'flex', gap: '10px' }}>
+                  <button className="lp-btn-primary" onClick={onTestCacheHit} style={{ fontSize: '12.5px', padding: '6px 14px' }}>
+                    Test Cache Read
+                  </button>
+                  <button className="lp-btn-demo" onClick={onInvalidateCache} style={{ fontSize: '12.5px', padding: '6px 14px' }}>
+                    Invalidate Cache
+                  </button>
                 </div>
               </div>
             </div>

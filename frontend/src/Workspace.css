@@ -2230,6 +2230,11 @@
   color: #fafafa;
 }
 
+[data-theme="dark"] .ws-nav-dropdown option {
+  background: #09090b;
+  color: #fafafa;
+}
+
 [data-theme="dark"] .ws-cache-badge {
   background: #0d0d10;
   border: 1px solid rgba(255, 255, 255, 0.10);
