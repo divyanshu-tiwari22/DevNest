@@ -6,7 +6,7 @@ DevNest is a full-stack developer community platform with a high-performance **G
 
 ---
 
-## 📚 Documentation Index
+## Documentation Index
 
 Explore the different documentation sections below:
 
