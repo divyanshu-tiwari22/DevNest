@@ -1,45 +1,31 @@
-# DevNest Documentation Hub
+# DevNest (DevPulse) Documentation Hub
 
-Welcome to the documentation for **DevNest** (Project Codename: *Devpulse*).
+Welcome to the documentation for **DevNest** (Platform Name: *DevPulse*), an individual developer GitHub activity compilation and engineering progress analytics platform.
 
-DevNest is a full-stack developer community platform with a high-performance **Go 1.22 (Gin + GORM)** backend and a **React 18 + Vite + TypeScript** frontend.
+DevPulse uses a modular **Node.js 22 (Express + Sequelize + ioredis)** backend (`backend/`) paired with a **React 19 + TypeScript + Vite** frontend (`frontend/`).
 
 ---
 
 ## Documentation Index
 
-Explore the different documentation sections below:
-
 1. [**Architecture & Overview**](./architecture.md)
-   - High-level system architecture diagram
+   - High-level request flow across Express, middleware, workers, Redis, and PostgreSQL
    - Project directory tree
-   - Core design principles
-
 2. [**Setup & Installation Guide**](./setup-and-installation.md)
-   - System prerequisites (Go, PostgreSQL, Docker)
-   - Environment variables reference (`.env`)
-   - Step-by-step instructions to run the backend and database
-
-3. [**Go Backend Package Reference**](./backend-packages.md)
-   - Detailed breakdown of internal packages (`config`, `db`, `models`, `schemas`, `auth`, `services`, `handlers`, `middleware`)
-
+   - Prerequisites (Node.js, PostgreSQL, Redis, Docker Compose)
+   - Environment variables (`backend/.env`)
+   - Running the API server, standalone worker, and test suite
+3. [**Node.js Backend Module Reference**](./backend-packages.md)
+   - Reference for every module under `backend/src/` (`config`, `db`, `models`, `schemas`, `auth`, `cache`, `middleware`, `services`, `worker`, `controllers`, `routes`)
 4. [**API Reference**](./api-reference.md)
-   - REST API specifications (`/health`, `/users`, `/auth`)
-   - Query parameters, status codes, and JSON payloads
-   - Ready-to-use `curl` testing commands
-
+   - REST API endpoints (`/health`, `/ready`, `/auth/*`, `/users/*`, `/organizations/*`, `/projects`, `/tasks`, `/repositories/*`, `/webhooks/*`, `/inbox/*`, `/dashboard/*`, `/analytics/*`, `/notifications/*`, `/jobs/*`, `/ai/*`)
 5. [**Database Guide**](./database.md)
-   - PostgreSQL schema definition
-   - GORM ORM models & auto-migration details
-   - Docker commands for PostgreSQL
-
-6. [**Python to Go Migration Guide**](./migration-guide.md)
-   - Comprehensive mapping of Python/FastAPI files to Go equivalents
-   - Python vs. Go library comparison chart
-
+   - 14 PostgreSQL tables managed via Sequelize
+   - Unique and composite indexes
+6. [**Go to Node.js Migration Guide**](./migration-guide.md)
+   - File-by-file mapping from the previous Go (`backend-go/`) implementation to Node.js (`backend/`)
+   - Library equivalents and architectural improvements
 7. [**Frontend Guide**](./frontend.md)
-   - React + Vite + TypeScript setup
-   - Scripts and build commands
-
+   - React + TypeScript + Vite structure and commands
 8. [**Changelog & History**](./changelog.md)
-   - Record of modifications, features, and migration milestones
+   - Record of migrations, backend/UI updates, and milestones

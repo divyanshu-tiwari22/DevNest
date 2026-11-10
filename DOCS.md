@@ -1,9 +1,10 @@
-# DevNest — Project Documentation
+# DevNest (DevPulse) — Project Documentation
 
-> **Project codename:** Devpulse  
-> **Backend language:** Go 1.22  
-> **Original backend:** Python 3.14 / FastAPI (located in `backend/`)  
-> **Go backend:** located in `backend-go/`
+> **Platform Name:** DevPulse (DevNest)
+> **Purpose:** Individual developer GitHub activity compilation, webhook pipeline, and engineering progress analytics
+> **Backend:** Node.js 22 (Express + Sequelize + ioredis) located in `backend/`
+> **Frontend:** React 19 + TypeScript + Vite located in `frontend/`
+> **Database & Cache:** PostgreSQL 17 + Redis 7 (with in-memory fallback)
 
 ---
 
@@ -12,13 +13,13 @@
 1. [Project Overview](#1-project-overview)
 2. [Architecture](#2-architecture)
 3. [Directory Structure](#3-directory-structure)
-4. [Go Backend — Package Reference](#4-go-backend--package-reference)
+4. [Node.js Backend — Module Reference](#4-nodejs-backend--module-reference)
 5. [API Endpoints](#5-api-endpoints)
-6. [Python → Go Migration Map](#6-python--go-migration-map)
+6. [Go to Node.js Migration Map](#6-go-to-nodejs-migration-map)
 7. [Requirements & Installation](#7-requirements--installation)
 8. [Environment Variables](#8-environment-variables)
-9. [Running the Backend Server](#9-running-the-backend-server)
-10. [Database](#10-database)
+9. [Running the Backend & Tests](#9-running-the-backend--tests)
+10. [Database Schema](#10-database-schema)
 11. [Frontend](#11-frontend)
 12. [Changelog](#12-changelog)
 
@@ -26,37 +27,63 @@
 
 ## 1. Project Overview
 
-DevNest (Devpulse) is a full-stack developer community platform.  
-The backend exposes a REST API that handles:
+DevPulse compiles an individual engineer's GitHub activity (commits, pull requests, issues, CI runs, and reviews) into a unified progress dashboard, ranked Developer Inbox, and repository health telemetry service.
 
-- **User management** — register, list, fetch, update, delete users  
-- **Authentication** — JWT-based login/register, protected routes  
-- **Health check** — `GET /health`
+Core backend capabilities on port `8000`:
+
+- **Authentication & RBAC** — bcrypt password hashing, HS256 JWT tokens, demo workspace login (`@alex-dev`), and organization membership checks (`owner`, `admin`, `member`)
+- **Workspace & Activity Sync** — automatic workspace provisioning with seeded repositories, issues, PRs, tasks, and 14-day metrics
+- **GitHub Webhook Pipeline** — raw-body HMAC-SHA256 (`X-Hub-Signature-256`) verification, `X-GitHub-Delivery` idempotency, persistence, and interactive webhook simulator
+- **Redis Cache-Aside & Fixed-Window Rate Limiting** — versioned dashboard keys (`dashboard:user:{id}:v1`, 60s TTL) with `X-Cache: HIT | MISS` and `X-RateLimit-*` headers, plus automatic in-memory fallback when Redis is unavailable
+- **Background Worker Pool & DLQ** — async job queue (`devpulse:jobs:v1`) with exponential backoff retries (`2^attempts` seconds), `dead_letter` failure tracking, and manual retry recovery
+- **Deterministic Priority Scoring & Analytics** — weighted inbox ranking (`urgency + age_weight + direct_assignment + blocking_factor + repo_weight`), PR cycle time/review latency metrics, and keyword AI issue classification
 
 ---
 
 ## 2. Architecture
 
 ```
-Client (React/Vite)
-       │
-       ▼
-  Gin HTTP Router  (port 8000)
-       │
-  ┌────┴────────────────────┐
-  │   Auth Middleware (JWT)  │
-  └────┬────────────────────┘
-       │
-  ┌────┴────────────┬──────────────┐
-  │  /users routes  │  /auth routes │
-  │  UserHandler    │  AuthHandler  │
-  └────┬────────────┴──────┬───────┘
-       │                    │
-       └────────┬───────────┘
-                │
-          UserService
-                │
-          GORM (PostgreSQL)
+                  +-----------------------------+
+                  |   Client (React / Vite)     |
+                  +--------------+--------------+
+                                 | HTTP / JSON
+                                 v
+                  +-----------------------------+
+                  |  Express App (:8000)        |
+                  |  helmet, cors, rateLimiter  |
+                  +--------------+--------------+
+                                 |
+           +---------------------+---------------------+
+           |                                           |
+           v                                           v
++---------------------+                     +---------------------+
+|  Auth Middleware    |                     |   Public Endpoints  |
+|  (Bearer JWT +      |                     |  (/health, /ready,  |
+|   Org RBAC Check)   |                     |   /auth/*, /users,  |
++----------+----------+                     |   /webhooks/github) |
+           |                                +----------+----------+
+           v                                           |
++---------------------+                                |
+| Protected Routes    |                                |
+| & Controllers       |<-------------------------------+
++----------+----------+
+           |
+           +------------------------+------------------------+
+           |                        |                        |
+           v                        v                        v
++------------------+    +----------------------+    +------------------+
+| Services & Core  |    | Cache & Rate Limiter |    | Background Pool  |
+| (UserService,    |    | (ioredis +           |    | (Retry/Backoff   |
+|  Inbox Scoring)  |    |  memory fallback)    |    |  + DLQ Worker)   |
++--------+---------+    +----------------------+    +--------+---------+
+         |                                                   |
+         +-------------------------+-------------------------+
+                                   |
+                                   v
+                        +---------------------+
+                        | Sequelize ORM       |
+                        | (PostgreSQL 17)     |
+                        +---------------------+
 ```
 
 ---
@@ -65,432 +92,200 @@ Client (React/Vite)
 
 ```
 DevNest/
-├── backend/                  # Original Python/FastAPI backend (kept for reference)
-│   └── app/
-│       ├── main.py
-│       ├── core/config.py
-│       ├── db/session.py
-│       ├── models/user.py
-│       ├── schemas/user.py
-│       ├── schemas/auth.py
-│       ├── routers/usersRoute.py
-│       ├── services/user_service.py
-│       ├── auth/router.py
-│       ├── auth/service.py
-│       ├── auth/security.py
-│       └── auth/dependencies.py
-│
-├── backend-go/               # ← NEW: Go backend (full conversion)
-│   ├── cmd/server/
-│   │   └── main.go           # Entry point
-│   ├── internal/
+├── backend/
+│   ├── src/
+│   │   ├── server.js                      # API server entrypoint (:8000)
+│   │   ├── workerRunner.js                # Standalone background worker process
+│   │   ├── app.js                         # Express app factory & global middleware
 │   │   ├── config/
-│   │   │   └── config.go     # Environment config
+│   │   │   └── config.js                  # Environment config loader (dotenv)
 │   │   ├── db/
-│   │   │   └── db.go         # GORM PostgreSQL connection
+│   │   │   └── database.js                # Sequelize lifecycle, 14-table sync, seeder
 │   │   ├── models/
-│   │   │   └── user.go       # User GORM model
+│   │   │   ├── index.js                   # Model registry re-exports
+│   │   │   └── models.js                  # 14 Sequelize ORM definitions
 │   │   ├── schemas/
-│   │   │   └── user.go       # Request/Response DTOs
+│   │   │   └── validationSchemas.js       # Zod validators & response serializers
 │   │   ├── auth/
-│   │   │   └── security.go   # bcrypt + JWT utilities
+│   │   │   └── security.js                # bcryptjs & HS256 JWT utilities
+│   │   ├── cache/
+│   │   │   └── redisCache.js              # ioredis cache-aside, rate-limit & queue
+│   │   ├── middleware/
+│   │   │   ├── corsMiddleware.js          # CORS & exposed observability headers
+│   │   │   ├── rateLimitMiddleware.js     # Fixed-window IP rate limiter (180/60s)
+│   │   │   └── authMiddleware.js          # JWT validation & checkOrgMembership RBAC
 │   │   ├── services/
-│   │   │   └── user_service.go  # Business logic
-│   │   ├── handlers/
-│   │   │   ├── users.go      # /users HTTP handlers
-│   │   │   └── auth.go       # /auth HTTP handlers
-│   │   └── middleware/
-│   │       └── auth.go       # JWT auth middleware
-│   ├── go.mod
-│   ├── go.sum                # generated by `go mod tidy`
+│   │   │   └── userService.js             # User CRUD, registration, login, demo user
+│   │   ├── worker/
+│   │   │   └── backgroundWorker.js        # Worker pool, backoff/DLQ, inbox & AI scoring
+│   │   ├── controllers/
+│   │   │   ├── authController.js          # /auth/* & /me handlers
+│   │   │   ├── usersController.js         # /users/* CRUD handlers
+│   │   │   ├── organizationsController.js # /organizations, /projects, /tasks handlers
+│   │   │   ├── repositoriesController.js  # /repositories, issues & PR handlers
+│   │   │   ├── webhooksController.js      # /webhooks/github HMAC & simulator handlers
+│   │   │   └── intelligenceController.js  # /inbox, /dashboard, /analytics, /jobs, /ai
+│   │   ├── routes/
+│   │   │   ├── authRoutes.js
+│   │   │   ├── userRoutes.js
+│   │   │   ├── organizationRoutes.js
+│   │   │   ├── repositoryRoutes.js
+│   │   │   ├── webhookRoutes.js
+│   │   │   └── intelligenceRoutes.js
+│   │   └── tests/
+│   │       └── devpulse.test.js           # Node test runner + Supertest integration suite
+│   ├── package.json
+│   ├── .env
 │   └── .env.example
-│
-├── frontend/                 # React + Vite + TypeScript frontend
-│   └── src/
-│       ├── App.tsx
-│       └── main.tsx
-│
-├── docker-compose.yml        # PostgreSQL service
-├── README.md
-└── DOCS.md                   # This file
+├── frontend/                              # React 19 + TypeScript + Vite SPA
+├── docs/                                  # Modular documentation
+├── docker-compose.yml                     # PostgreSQL 17 + Redis 7 services
+└── DOCS.md                                # This overview document
 ```
 
 ---
 
-## 4. Go Backend — Package Reference
+## 4. Node.js Backend — Module Reference
 
-### `internal/config`
-Loads all environment variables on startup.  
-`config.Load()` returns a `*Settings` struct.
+### `src/config/config.js`
+Loads `.env` via `dotenv` and exports `loadConfig()` returning database, Redis, JWT, GitHub webhook, frontend CORS, and server port settings.
 
-| Field | Env Var | Default |
-|---|---|---|
-| `DatabaseURL` | `DATABASE_URL` | — |
-| `SecretKey` | `SECRET_KEY` | — |
-| `JWTAlgorithm` | `JWT_ALGORITHM` | `HS256` |
-| `AccessTokenExpireMinutes` | `ACCESS_TOKEN_EXPIRE_MINUTES` | `30` |
+### `src/db/database.js`
+- `connectDatabase(databaseUrl)`: initializes Sequelize (`postgres` dialect in production/dev, `sqlite` supported for isolated tests), synchronizes all 14 tables, and ensures unique indexes exist.
+- `ensureUserWorkspace(user)`: uses an in-flight per-user Promise lock so parallel login/sync calls safely seed an organization, 2 projects, 3 repositories, 5 issues, 5 pull requests, 3 tasks, 14 days of daily metrics, webhook events, job runs, and notifications without race conditions.
 
----
+### `src/models/models.js`
+Defines and registers 14 Sequelize models matching the relational schema and `snake_case` JSON fields:
+`User`, `Organization`, `OrganizationMember`, `Project`, `Repository`, `Issue`, `PullRequest`, `Review`, `GitHubEvent`, `Task`, `InboxItem`, `Notification`, `DailyMetric`, `JobRun`.
 
-### `internal/db`
-`db.Connect(dsn)` opens a GORM connection and runs `AutoMigrate` to create/update the `users` table.  
-The global `db.DB` variable is used by handlers/services.
+### `src/cache/redisCache.js`
+`CacheStore` wraps `ioredis` with short connection timeouts and seamless in-memory fallback (`redis` vs `memory-fallback`) for:
+- Key/value cache (`get`, `set`, `del`, `invalidatePrefix`)
+- Fixed-window rate limiter (`allowRateLimit`)
+- FIFO queue transport (`enqueue`, `dequeue`)
+- Telemetry counters (`stats()`)
 
----
+### `src/middleware/`
+- `corsMiddleware.js`: sets `Access-Control-*` headers and exposes `X-RateLimit-Limit`, `X-RateLimit-Remaining`, `X-RateLimit-Reset`, and `X-Cache`.
+- `rateLimitMiddleware.js`: enforces 180 requests per 60 seconds per client IP (`429` on limit exceeded).
+- `authMiddleware.js`: validates `Authorization: Bearer <token>` and provides `checkOrgMembership(userId, orgId)`.
 
-### `internal/models`
-
-**`User`**
-
-| Column | Type | Constraints |
-|---|---|---|
-| `id` | `uint` | Primary key, auto-increment |
-| `email` | `varchar(255)` | Unique, not null |
-| `username` | `varchar(50)` | Unique, not null |
-| `password_hash` | `varchar(255)` | Not null, never returned in JSON |
-| `created_at` | `timestamp` | Auto-set on create |
-
----
-
-### `internal/schemas`
-
-| Struct | Direction | Description |
-|---|---|---|
-| `UserCreate` | Request | `email`, `username`, `password` (all required) |
-| `UserUpdate` | Request | `email?`, `username?` (all optional) |
-| `UserResponse` | Response | `id`, `email`, `username`, `created_at` |
-| `UserListResponse` | Response | `items[]`, `page`, `limit`, `total`, `total_pages` |
-| `Token` | Response | `access_token`, `token_type` |
-| `LoginRequest` | Request | `username`, `password` |
-
----
-
-### `internal/auth`
-
-| Function | Description |
-|---|---|
-| `HashPassword(password)` | bcrypt hash |
-| `VerifyPassword(plain, hash)` | bcrypt compare |
-| `CreateAccessToken(userID, cfg)` | Signs HS256 JWT |
-| `DecodeAccessToken(token, cfg)` | Validates & parses JWT, returns `userID` |
-
----
-
-### `internal/middleware`
-
-**`AuthMiddleware(cfg)`** — Gin middleware that:
-1. Reads `Authorization: Bearer <token>` header
-2. Calls `auth.DecodeAccessToken`
-3. Fetches user from DB
-4. Stores `*models.User` in context via `c.Set("currentUser", user)`
-
-**`GetCurrentUser(c)`** — Helper to retrieve the user from context in handlers.
-
----
-
-### `internal/services`
-
-**`UserService`** consolidates both `user_service.py` and `auth/service.py`.
-
-| Method | Description |
-|---|---|
-| `CreateUser(data)` | Create user (for `/users` endpoint) |
-| `GetUsers(page, limit, search, sortBy, order)` | Paginated list with search + sort |
-| `GetUserByID(id)` | Fetch by primary key |
-| `UpdateUser(user, data)` | Partial update |
-| `DeleteUser(user)` | Hard delete |
-| `RegisterUser(data)` | Check uniqueness then create with hashed password |
-| `AuthenticateUser(username, password)` | Lookup + bcrypt verify |
-
----
-
-### `internal/handlers`
-
-**`UserHandler`** → `RegisterRoutes(rg)` mounts:
-- `POST   /users/`
-- `GET    /users/`
-- `GET    /users/:id`
-- `PATCH  /users/:id`
-- `DELETE /users/:id`
-
-**`AuthHandler`** → `RegisterRoutes(rg, authMW)` mounts:
-- `POST /auth/register`
-- `POST /auth/login`
-- `GET  /auth/me` *(protected by JWT middleware)*
+### `src/worker/backgroundWorker.js`
+- Runs configurable worker loops polling `devpulse:jobs:v1` plus a 2-second retry scheduler.
+- Retries failed jobs with `2^attempts` seconds backoff and moves permanently failing jobs (3 attempts) to `dead_letter`.
+- Implements `recomputeDeveloperInbox(userId, orgId)`, `refreshRepositoryMetrics(repoId)`, `classifyIssueWithAI(issueId)`, and handlers for all 7 job types.
 
 ---
 
 ## 5. API Endpoints
 
-### Health
-
-| Method | Path | Auth | Description |
-|---|---|---|---|
-| GET | `/health` | No | Returns `{"status":"ok"}` |
-
-### Users
-
-| Method | Path | Auth | Description |
-|---|---|---|---|
-| POST | `/users/` | No | Create user |
-| GET | `/users/` | No | List users (paginated) |
-| GET | `/users/:id` | No | Get user by ID |
-| PATCH | `/users/:id` | No | Update user |
-| DELETE | `/users/:id` | No | Delete user → 204 |
-
-**Query params for `GET /users/`:**
-
-| Param | Default | Constraints |
-|---|---|---|
-| `page` | 1 | >= 1 |
-| `limit` | 20 | 1–100 |
-| `search` | — | searches username + email |
-| `sort_by` | `id` | `id`, `username`, `email`, `created_at` |
-| `order` | `asc` | `asc` or `desc` |
-
-### Auth
-
-| Method | Path | Auth | Description |
-|---|---|---|---|
-| POST | `/auth/register` | No | Register new user |
-| POST | `/auth/login` | No | Login → JWT token |
-| GET | `/auth/me` | Bearer JWT | Get current user |
-
-> **Note:** `/auth/login` accepts a **JSON body** (`username` + `password`), unlike the original Python version which used an OAuth2 form.
+See [`docs/api-reference.md`](./docs/api-reference.md) for the full endpoint matrix across `/health`, `/ready`, `/auth/*`, `/me`, `/users/*`, `/organizations/*`, `/projects`, `/tasks`, `/repositories/*`, `/webhooks/*`, `/inbox/*`, `/dashboard/*`, `/analytics/repositories/:id`, `/notifications/*`, `/jobs/*`, and `/ai/*`.
 
 ---
 
-## 6. Python → Go Migration Map
+## 6. Go to Node.js Migration Map
 
-### File-level mapping
-
-| Python file | Go equivalent |
-|---|---|
-| `app/main.py` | `cmd/server/main.go` |
-| `app/core/config.py` | `internal/config/config.go` |
-| `app/db/session.py` | `internal/db/db.go` |
-| `app/models/user.py` | `internal/models/user.go` |
-| `app/schemas/user.py` | `internal/schemas/user.go` |
-| `app/schemas/auth.py` | `internal/schemas/user.go` (Token struct) |
-| `app/routers/usersRoute.py` | `internal/handlers/users.go` |
-| `app/services/user_service.py` | `internal/services/user_service.go` |
-| `app/auth/router.py` | `internal/handlers/auth.go` |
-| `app/auth/service.py` | `internal/services/user_service.go` (RegisterUser, AuthenticateUser) |
-| `app/auth/security.py` | `internal/auth/security.go` |
-| `app/auth/dependencies.py` | `internal/middleware/auth.go` |
-
-### Library mapping
-
-| Python library | Go library |
-|---|---|
-| FastAPI | `github.com/gin-gonic/gin` |
-| SQLAlchemy (ORM) | `gorm.io/gorm` |
-| SQLAlchemy (Postgres driver) | `gorm.io/driver/postgres` |
-| Pydantic (validation) | Gin struct binding tags `binding:"required,email"` |
-| python-jose / PyJWT | `github.com/golang-jwt/jwt/v5` |
-| pwdlib / bcrypt | `golang.org/x/crypto/bcrypt` |
-| python-dotenv | `github.com/joho/godotenv` |
-| Uvicorn (ASGI server) | Built-in Go HTTP server (via Gin `.Run()`) |
+| Legacy Go File (`backend-go/`) | Node.js Target (`backend/src/`) | Responsibility |
+|---|---|---|
+| `cmd/server/main.go` | `server.js` + `app.js` | API server bootstrap, Express setup, routing |
+| `cmd/worker/main.go` | `workerRunner.js` | Standalone background worker daemon |
+| `internal/config/config.go` | `config/config.js` | Environment config loader |
+| `internal/db/db.go` | `db/database.js` | Sequelize connection, auto-sync, seeding |
+| `internal/models/user.go` | `models/models.js` | 14 relational table models |
+| `internal/schemas/user.go` | `schemas/validationSchemas.js` | Zod DTO validation & serializers |
+| `internal/auth/security.go` | `auth/security.js` | `bcryptjs` + HS256 JWT helpers |
+| `internal/cache/redis.go` | `cache/redisCache.js` | `ioredis` cache, rate limiter, & fallback |
+| `internal/middleware/auth.go` | `middleware/*.js` | CORS, rate limiting, JWT & RBAC middleware |
+| `internal/services/user_service.go` | `services/userService.js` | User & auth business logic |
+| `internal/worker/worker.go` | `worker/backgroundWorker.js` | Async worker pool, retries, priority scoring |
+| `internal/handlers/*.go` | `controllers/*.js` + `routes/*.js` | Express route definitions & HTTP handlers |
+| `internal/handlers/devpulse_test.go` | `tests/devpulse.test.js` | Unit + Supertest API integration tests |
 
 ---
 
 ## 7. Requirements & Installation
 
-### System Requirements
-
-| Software | Version | Purpose |
-|---|---|---|
-| **Go** | 1.22+ | Compile and run the backend |
-| **PostgreSQL** | 15+ | Primary database |
-| **Docker** *(optional)* | any | Run PostgreSQL in a container |
-| **Docker Compose** *(optional)* | v2 | Orchestrate the DB container |
-
----
-
-### Installing Go
-
-**Ubuntu / Debian:**
+- **Node.js:** v20+ (v22 recommended)
+- **npm:** v9+
+- **PostgreSQL:** 15+ (17 configured in `docker-compose.yml`)
+- **Redis:** 7+ (optional; automatic in-memory fallback if unavailable)
+- **Docker & Docker Compose:** recommended for local PostgreSQL and Redis containers
 
 ```bash
-# Download the latest Go tarball (adjust version as needed)
-wget https://go.dev/dl/go1.22.5.linux-amd64.tar.gz
-
-# Remove any previous installation and extract
-sudo rm -rf /usr/local/go
-sudo tar -C /usr/local -xzf go1.22.5.linux-amd64.tar.gz
-
-# Add Go to PATH — add this line to ~/.bashrc or ~/.zshrc
-echo 'export PATH=$PATH:/usr/local/go/bin' >> ~/.bashrc
-source ~/.bashrc
-
-# Verify
-go version
-# go version go1.22.5 linux/amd64
-```
-
----
-
-### Installing PostgreSQL (without Docker)
-
-```bash
-sudo apt update
-sudo apt install postgresql postgresql-contrib
-
-# Start and enable the service
-sudo systemctl start postgresql
-sudo systemctl enable postgresql
-
-# Create user and database
-sudo -u postgres psql <<EOF
-CREATE USER devpulse WITH PASSWORD 'devpulse';
-CREATE DATABASE devpulse OWNER devpulse;
-GRANT ALL PRIVILEGES ON DATABASE devpulse TO devpulse;
-EOF
-```
-
----
-
-### Using Docker (Recommended — easiest setup)
-
-The existing `docker-compose.yml` already defines PostgreSQL:
-
-```bash
-# From the DevNest project root
+# Start PostgreSQL 17 and Redis 7
 docker compose up -d
 
-# Check it's running
-docker compose ps
+# Install backend dependencies
+cd backend
+npm install
 ```
 
 ---
 
 ## 8. Environment Variables
 
-Copy the example file and fill in your values:
+Copy `backend/.env.example` to `backend/.env`:
 
-```bash
-cp backend-go/.env.example backend-go/.env
-```
-
-`backend-go/.env`:
-
-```env
-DATABASE_URL=postgres://devpulse:devpulse@localhost:5432/devpulse
-SECRET_KEY=your-super-secret-key-change-me
-JWT_ALGORITHM=HS256
-ACCESS_TOKEN_EXPIRE_MINUTES=30
-```
-
-| Variable | Required | Description |
+| Variable | Default | Description |
 |---|---|---|
-| `DATABASE_URL` | Yes | Full PostgreSQL connection string |
-| `SECRET_KEY` | Yes | Random secret for signing JWTs — **must be changed in production** |
-| `JWT_ALGORITHM` | No | JWT signing algorithm, defaults to `HS256` |
-| `ACCESS_TOKEN_EXPIRE_MINUTES` | No | Token lifetime, defaults to `30` |
+| `DATABASE_URL` | `postgres://devpulse:devpulse@localhost:5432/devpulse?sslmode=disable` | PostgreSQL connection URL |
+| `REDIS_URL` | `localhost:6379` | Redis host and port |
+| `SECRET_KEY` | `devpulse-super-secret-jwt-key-2026` | HMAC secret for HS256 JWT signing |
+| `JWT_ALGORITHM` | `HS256` | JWT signing algorithm |
+| `ACCESS_TOKEN_EXPIRE_MINUTES` | `1440` | Token expiration window in minutes |
+| `GITHUB_WEBHOOK_SECRET` | `devpulse-webhook-secret-2026` | Shared secret for `X-Hub-Signature-256` verification |
+| `FRONTEND_URL` | `http://localhost:5173` | Frontend origin |
+| `PORT` | `8000` | HTTP server port |
 
 ---
 
-## 9. Running the Backend Server
+## 9. Running the Backend & Tests
 
 ```bash
-# 1. Go into the Go backend directory
-cd backend-go
+cd backend
 
-# 2. Set up your .env
-cp .env.example .env
-# Edit .env with correct values
+# Start API server in watch mode
+npm run dev
 
-# 3. Start the database (if using Docker)
-cd ..
-docker compose up -d
-cd backend-go
+# Start production API server
+npm start
 
-# 4. Download all Go dependencies
-go mod tidy
+# Start standalone worker process (optional extra concurrency)
+npm run worker
 
-# 5a. Run directly (development)
-go run ./cmd/server
-
-# 5b. Or build a binary and run it
-go build -o devnest ./cmd/server
-./devnest
+# Run full unit & Supertest integration test suite
+npm test
 ```
 
-The server will start at **http://localhost:8000** with logs like:
-
-```
-Database connection established
-Database migration complete
-[GIN-debug] Listening and serving HTTP on :8000
-```
-
-### Example curl commands
+Example smoke test against `http://localhost:8000`:
 
 ```bash
-# Health check
 curl http://localhost:8000/health
 
-# Register
-curl -X POST http://localhost:8000/auth/register \
-  -H "Content-Type: application/json" \
-  -d '{"email":"dev@example.com","username":"devuser","password":"secret123"}'
-
-# Login — save the token
-TOKEN=$(curl -s -X POST http://localhost:8000/auth/login \
-  -H "Content-Type: application/json" \
-  -d '{"username":"devuser","password":"secret123"}' | jq -r .access_token)
-
-# Get current user
-curl http://localhost:8000/auth/me \
-  -H "Authorization: Bearer $TOKEN"
-
-# List users
-curl "http://localhost:8000/users/?page=1&limit=10&sort_by=created_at&order=desc"
+curl -X POST http://localhost:8000/auth/demo
 ```
 
 ---
 
-## 10. Database
+## 10. Database Schema
 
-- **RDBMS:** PostgreSQL 17 (defined in `docker-compose.yml`)
-- **ORM:** GORM v2 — auto-migrates on every startup
-- **Tables:** `users`
-
-### Schema
-
-```sql
-CREATE TABLE users (
-    id            SERIAL       PRIMARY KEY,
-    email         VARCHAR(255) UNIQUE NOT NULL,
-    username      VARCHAR(50)  UNIQUE NOT NULL,
-    password_hash VARCHAR(255) NOT NULL,
-    created_at    TIMESTAMP    NOT NULL DEFAULT now()
-);
-```
-
-> GORM `AutoMigrate` creates this table automatically on first run — no manual migration needed.
+See [`docs/database.md`](./docs/database.md) for the complete 14-table PostgreSQL relational schema and composite/unique index breakdown.
 
 ---
 
 ## 11. Frontend
 
-Located in `frontend/`. Built with React 18 + TypeScript + Vite.
+Located in `frontend/`. Built with React 19 + TypeScript + Vite.
 
 ```bash
 cd frontend
 npm install
-npm run dev      # Dev server → http://localhost:5173
-npm run build    # Production build → dist/
+npm run dev      # Dev server -> http://localhost:5173
+npm run build    # TypeScript check + production build -> dist/
 ```
 
 ---
 
 ## 12. Changelog
 
-| Date | Event |
-|---|---|
-| 2026-10-01 | Initial Python/FastAPI backend built (SQLAlchemy, Pydantic, JWT, bcrypt) |
-| 2026-10-01 | Frontend scaffolded with React + Vite + TypeScript |
-| 2026-10-01 | Full Go conversion: Gin + GORM + golang-jwt + bcrypt |
-| 2026-10-01 | Python backend preserved in `backend/`, Go backend in `backend-go/` |
-| 2026-10-01 | `DOCS.md` created — full project documentation |
+See [`docs/changelog.md`](./docs/changelog.md) for detailed release notes, including the 2026-11-10 migration from Go to Node.js/Express.

@@ -1,12 +1,12 @@
 # Frontend Documentation
 
-The frontend is located in the `frontend/` directory and built with **React 18**, **TypeScript**, and **Vite**.
+The frontend is located in `frontend/` and is built with **React 19**, **TypeScript**, and **Vite**. It communicates with the DevPulse Node.js + Express backend on `http://localhost:8000` (configurable via `VITE_API_URL`) and supports graceful simulation fallback when the backend is offline.
 
 ---
 
 ## 1. Tech Stack
 
-- **Framework:** React 18
+- **Framework:** React 19
 - **Language:** TypeScript
 - **Build Tool / Dev Server:** Vite
 - **Linting:** ESLint
@@ -17,17 +17,27 @@ The frontend is located in the `frontend/` directory and built with **React 18**
 
 ```
 frontend/
-├── public/              # Static assets (favicons, icons)
+├── public/                              # Static favicons (favicon.svg, favicon.png, favicon.ico)
 ├── src/
-│   ├── assets/          # Images and SVGs
-│   ├── App.css          # App styling
-│   ├── App.tsx          # Root React component
-│   ├── index.css        # Global CSS
-│   └── main.tsx         # Application entry point
-├── index.html           # HTML template
-├── package.json         # Node.js dependencies and scripts
-├── tsconfig.json        # TypeScript configuration
-└── vite.config.ts       # Vite build configuration
+│   ├── api/
+│   │   └── devpulse.ts                  # Typed REST client (`apiRequest`) & TypeScript interfaces
+│   ├── hooks/
+│   │   └── useDevPulse.ts               # Server health polling hook & fallback datasets
+│   ├── components/
+│   │   ├── LandingPage.tsx              # Public product landing page with fixed capsule navbar
+│   │   ├── AuthPage.tsx                 # Login / Sign Up flow with theme toggle & session redirect
+│   │   ├── WorkspaceApp.tsx             # GitHub activity compilation & progress dashboard
+│   │   ├── AnalyticsCharts.tsx          # Velocity, commit, and priority breakdown visualizations
+│   │   └── Icons.tsx                    # SVG icon components
+│   ├── App.tsx                          # Routing, auth state, theme state, and API integration
+│   ├── App.css                          # Landing and auth styling
+│   ├── Workspace.css                    # Dashboard & analytics workspace styling
+│   ├── index.css                        # Global CSS tokens & light/dark mode variables
+│   └── main.tsx                         # React entry point
+├── index.html                           # HTML template & favicon links
+├── package.json                         # Dependencies and scripts
+├── tsconfig.json                        # TypeScript configuration
+└── vite.config.ts                       # Vite configuration
 ```
 
 ---
@@ -37,19 +47,18 @@ frontend/
 From the `frontend` folder:
 
 ```bash
-# 1. Install dependencies
+# Install dependencies
 npm install
 
-# 2. Run local development server
+# Run local development server (http://localhost:5173)
 npm run dev
-# Running at: http://localhost:5173
 
-# 3. Build for production
+# Type-check and build for production
 npm run build
 
-# 4. Preview production build
+# Preview production build
 npm run preview
 
-# 5. Run lint checks
+# Run lint checks
 npm run lint
 ```

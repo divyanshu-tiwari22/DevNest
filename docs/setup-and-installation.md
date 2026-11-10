@@ -1,62 +1,39 @@
 # Setup and Installation Guide
 
-This guide walks through configuring prerequisites, environment variables, and running the DevNest Go backend.
+This guide covers prerequisites, environment variables, and running the DevPulse Node.js backend (`backend/`), PostgreSQL 17, and Redis 7.
 
 ---
 
 ## 1. System Requirements
 
-| Requirement                 | Minimum Version      | Notes                              |
-| --------------------------- | -------------------- | ---------------------------------- |
-| **Go**                      | 1.22+                | Backend runtime and toolchain      |
-| **PostgreSQL**              | 15+ (17 recommended) | Database server                    |
-| **Docker & Docker Compose** | Latest               | Recommended for running PostgreSQL |
+| Requirement | Minimum Version | Notes |
+|---|---|---|
+| **Node.js** | 20+ (22 recommended) | JavaScript runtime & built-in test runner |
+| **npm** | 9+ | Package manager |
+| **PostgreSQL** | 15+ (17 recommended) | Primary relational database |
+| **Redis** | 7+ (optional) | Cache-aside, rate limit, queue (falls back to memory automatically) |
+| **Docker & Docker Compose** | Latest | Recommended for local PostgreSQL + Redis |
 
 ---
 
-## 2. Installing Prerequisites
+## 2. Database & Redis Setup
 
-### Option A: Install Go (Linux / Ubuntu)
+### Option A: Docker Compose (Recommended)
 
-```bash
-# Download Go tarball
-wget https://go.dev/dl/go1.22.5.linux-amd64.tar.gz
-
-# Extract to /usr/local
-sudo rm -rf /usr/local/go
-sudo tar -C /usr/local -xzf go1.22.5.linux-amd64.tar.gz
-
-# Add Go to PATH (add to ~/.bashrc or ~/.zshrc)
-echo 'export PATH=$PATH:/usr/local/go/bin' >> ~/.bashrc
-source ~/.bashrc
-
-# Verify installation
-go version
-```
-
-### Option B: PostgreSQL via Docker (Recommended)
-
-Start the PostgreSQL service using the root `docker-compose.yml`:
+Start PostgreSQL 17 and Redis 7 from the project root using `docker-compose.yml`:
 
 ```bash
-# In the project root:
 docker compose up -d
-
-# Verify container is running:
 docker compose ps
 ```
 
-### Option C: PostgreSQL Native Installation
+### Option B: Native PostgreSQL Setup
 
 ```bash
 sudo apt update
 sudo apt install postgresql postgresql-contrib
-
-# Start service
 sudo systemctl start postgresql
-sudo systemctl enable postgresql
 
-# Create database and user
 sudo -u postgres psql <<EOF
 CREATE USER devpulse WITH PASSWORD 'devpulse';
 CREATE DATABASE devpulse OWNER devpulse;
@@ -68,52 +45,73 @@ EOF
 
 ## 3. Environment Configuration
 
-1. In the `backend-go` directory, create a `.env` file from the example template:
+1. Navigate to `backend/` and create `.env` from `.env.example`:
 
    ```bash
-   cd backend-go
+   cd backend
    cp .env.example .env
    ```
 
-2. Configure environment variables in `backend-go/.env`:
+2. Review or customize `backend/.env`:
 
-```env
-DATABASE_URL=postgres://devpulse:devpulse@localhost:5432/devpulse
-SECRET_KEY=your-super-secret-key-change-me
-JWT_ALGORITHM=HS256
-ACCESS_TOKEN_EXPIRE_MINUTES=30
-```
+   ```env
+   DATABASE_URL=postgres://devpulse:devpulse@localhost:5432/devpulse?sslmode=disable
+   REDIS_URL=localhost:6379
+   SECRET_KEY=devpulse-super-secret-jwt-key-2026
+   JWT_ALGORITHM=HS256
+   ACCESS_TOKEN_EXPIRE_MINUTES=1440
+   GITHUB_CLIENT_ID=
+   GITHUB_CLIENT_SECRET=
+   GITHUB_TOKEN=
+   GITHUB_WEBHOOK_SECRET=devpulse-webhook-secret-2026
+   FRONTEND_URL=http://localhost:5173
+   PORT=8000
+   ```
 
-### Environment Variable Details
-
-| Variable                      | Required | Default | Description                                 |
-| ----------------------------- | -------- | ------- | ------------------------------------------- |
-| `DATABASE_URL`                | **Yes**  | —       | PostgreSQL connection DSN                   |
-| `SECRET_KEY`                  | **Yes**  | —       | Secret key used for signing JWT tokens      |
-| `JWT_ALGORITHM`               | No       | `HS256` | Algorithm for JWT signature                 |
-| `ACCESS_TOKEN_EXPIRE_MINUTES` | No       | `30`    | Expiration time of access tokens in minutes |
+| Variable | Required | Default | Description |
+|---|---|---|---|
+| `DATABASE_URL` | **Yes** | `postgres://devpulse:devpulse@localhost:5432/devpulse?sslmode=disable` | PostgreSQL connection URL |
+| `REDIS_URL` | No | `localhost:6379` | Redis address; falls back to in-memory if unreachable |
+| `SECRET_KEY` | **Yes** | `devpulse-super-secret-jwt-key-2026` | HMAC key for JWT tokens |
+| `JWT_ALGORITHM` | No | `HS256` | JWT signing algorithm |
+| `ACCESS_TOKEN_EXPIRE_MINUTES` | No | `1440` | Token lifetime in minutes |
+| `GITHUB_WEBHOOK_SECRET` | No | `devpulse-webhook-secret-2026` | Secret for verifying `X-Hub-Signature-256` |
+| `FRONTEND_URL` | No | `http://localhost:5173` | Frontend dev origin |
+| `PORT` | No | `8000` | API listening port |
 
 ---
 
-## 4. Running the Backend Server
+## 4. Installing & Running the Backend
 
 ```bash
-# Navigate to Go backend
-cd backend-go
+cd backend
 
-# Download all Go dependencies
-go mod tidy
+# Install npm packages
+npm install
 
-# Run the server in development mode
-go run ./cmd/server
+# Run API server with auto-reload
+npm run dev
+
+# Or run in standard production mode
+npm start
 ```
 
-### Building a Standalone Binary
+The server connects to PostgreSQL, synchronizes all 14 tables automatically, starts an in-process worker pool (2 workers), and listens on **http://localhost:8000**.
+
+### Optional: Standalone Worker Process
+
+To run a dedicated 4-worker pool in a separate process:
 
 ```bash
-cd backend-go
-go build -o devnest ./cmd/server
-./devnest
+cd backend
+npm run worker
 ```
 
-The server will automatically connect to PostgreSQL, run auto-migrations, and listen on **http://localhost:8000**.
+### Running the Automated Test Suite
+
+The backend includes a self-contained test suite using Node's native test runner (`node --test`), `supertest`, and an isolated in-memory SQLite + memory-fallback store:
+
+```bash
+cd backend
+npm test
+```

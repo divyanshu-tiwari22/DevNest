@@ -1,49 +1,58 @@
 # Architecture & System Overview
 
-> **Project Name:** DevNest  
-> **Codename:** Devpulse  
-> **Backend:** Go 1.22 (Gin + GORM)  
-> **Frontend:** React 18 + TypeScript + Vite  
-> **Database:** PostgreSQL 17  
+> **Platform Name:** DevPulse (DevNest)
+> **Backend:** Node.js 22 (Express 4 + Sequelize 6 + ioredis 5)
+> **Frontend:** React 19 + TypeScript + Vite
+> **Database:** PostgreSQL 17
+> **Cache / Queue:** Redis 7 (with automatic in-memory fallback)
 
 ---
 
 ## High-Level Architecture
 
-The platform follows a layered clean-architecture design:
+The backend follows a layered, dependency-acyclic CommonJS architecture in `backend/src/`:
 
 ```
-                  ┌────────────────────────┐
-                  │ Client (React / Vite)  │
-                  └───────────┬────────────┘
-                              │ HTTP / JSON
-                              ▼
-                  ┌────────────────────────┐
-                  │  Gin Engine (:8000)    │
-                  └───────────┬────────────┘
-                              │
-               ┌──────────────┴──────────────┐
-               │                             │
-    ┌──────────▼──────────┐       ┌──────────▼──────────┐
-    │  Auth Middleware    │       │   Public Handlers   │
-    │  (JWT Validation)   │       │  (/health, /auth)   │
-    └──────────┬──────────┘       └──────────┬──────────┘
-               │                             │
-    ┌──────────▼──────────┐                  │
-    │ Protected Handlers  │                  │
-    │ (/users, /auth/me)  │                  │
-    └──────────┬──────────┘                  │
-               │                             │
-               └──────────────┬──────────────┘
-                              ▼
-                  ┌────────────────────────┐
-                  │    Service Layer       │
-                  │     (UserService)      │
-                  └───────────┬────────────┘
-                              ▼
-                  ┌────────────────────────┐
-                  │  GORM & PostgreSQL 17  │
-                  └────────────────────────┘
+                  +-----------------------------+
+                  |  Client (React / Vite SPA)  |
+                  +--------------+--------------+
+                                 | HTTP / JSON
+                                 v
+                  +-----------------------------+
+                  |   Express App (:8000)       |
+                  |  helmet + cors + rateLimit  |
+                  +--------------+--------------+
+                                 |
+           +---------------------+---------------------+
+           |                                           |
+           v                                           v
++---------------------+                     +---------------------+
+|  Auth Middleware    |                     |   Public Routes     |
+|  (JWT + Org RBAC)   |                     |  (/health, /ready,  |
++----------+----------+                     |   /auth/*, /users,  |
+           |                                |   /webhooks/github) |
+           v                                +----------+----------+
++---------------------+                                |
+| Protected Routers   |<-------------------------------+
+| & Controllers       |
++----------+----------+
+           |
+           +------------------------+------------------------+
+           |                        |                        |
+           v                        v                        v
++------------------+    +----------------------+    +------------------+
+| Service Layer    |    | Cache & Rate Limiter |    | Background Pool  |
+| (UserService,    |    | (ioredis CacheStore  |    | (Retry/Backoff   |
+|  Zod Schemas)    |    |  + memory fallback)  |    |  + DLQ Worker)   |
++--------+---------+    +----------------------+    +--------+---------+
+         |                                                   |
+         +-------------------------+-------------------------+
+                                   |
+                                   v
+                        +---------------------+
+                        |  Sequelize ORM      |
+                        |  (PostgreSQL 17)    |
+                        +---------------------+
 ```
 
 ---
@@ -52,65 +61,63 @@ The platform follows a layered clean-architecture design:
 
 ```
 DevNest/
-├── backend/                     # Original Python/FastAPI backend (archived for reference)
-│   └── app/
-│       ├── main.py
-│       ├── core/config.py
-│       ├── db/session.py
-│       ├── models/user.py
-│       ├── schemas/user.py
-│       ├── schemas/auth.py
-│       ├── routers/usersRoute.py
-│       ├── services/user_service.py
-│       ├── auth/router.py
-│       ├── auth/service.py
-│       ├── auth/security.py
-│       └── auth/dependencies.py
-│
-├── backend-go/                  # Go Backend Implementation
-│   ├── cmd/
-│   │   └── server/
-│   │       └── main.go          # Application Entrypoint
-│   ├── internal/
-│   │   ├── config/
-│   │   │   └── config.go        # Environment and Settings Loader
-│   │   ├── db/
-│   │   │   └── db.go            # GORM PostgreSQL Connection
-│   │   ├── models/
-│   │   │   └── user.go          # GORM Database Models
-│   │   ├── schemas/
-│   │   │   └── user.go          # Request & Response DTOs
-│   │   ├── auth/
-│   │   │   └── security.go      # JWT and Bcrypt Helper Functions
-│   │   ├── services/
-│   │   │   └── user_service.go  # Business Logic
-│   │   ├── handlers/
-│   │   │   ├── users.go         # /users HTTP Handlers
-│   │   │   └── auth.go          # /auth HTTP Handlers
-│   │   └── middleware/
-│   │       └── auth.go          # JWT Auth Middleware
-│   ├── go.mod
-│   ├── go.sum                   # Dependency Checksums
-│   └── .env.example
-│
-├── frontend/                    # React 18 + Vite Frontend
+├── backend/                               # Active Node.js + Express Backend
 │   ├── src/
+│   │   ├── server.js                      # HTTP server startup & graceful shutdown
+│   │   ├── workerRunner.js                # Standalone background worker process
+│   │   ├── app.js                         # Express app factory & middleware chain
+│   │   ├── config/
+│   │   │   └── config.js                  # Environment & settings loader
+│   │   ├── db/
+│   │   │   └── database.js                # Sequelize lifecycle, table sync, seeder
+│   │   ├── models/
+│   │   │   ├── index.js                   # Model registry exports
+│   │   │   └── models.js                  # All 14 Sequelize relational models
+│   │   ├── schemas/
+│   │   │   └── validationSchemas.js       # Zod request validators & serializers
+│   │   ├── auth/
+│   │   │   └── security.js                # bcryptjs hashing & HS256 JWT helpers
+│   │   ├── cache/
+│   │   │   └── redisCache.js              # ioredis cache-aside, rate limit, queue
+│   │   ├── middleware/
+│   │   │   ├── corsMiddleware.js          # CORS & observability header exposure
+│   │   │   ├── rateLimitMiddleware.js     # Fixed-window IP rate limiter
+│   │   │   └── authMiddleware.js          # Bearer JWT verification & org RBAC
+│   │   ├── services/
+│   │   │   └── userService.js             # User CRUD, registration, login, demo
+│   │   ├── worker/
+│   │   │   └── backgroundWorker.js        # Worker pool, retries, DLQ, inbox scoring
+│   │   ├── controllers/
+│   │   │   ├── authController.js
+│   │   │   ├── usersController.js
+│   │   │   ├── organizationsController.js
+│   │   │   ├── repositoriesController.js
+│   │   │   ├── webhooksController.js
+│   │   │   └── intelligenceController.js
+│   │   ├── routes/
+│   │   │   ├── authRoutes.js
+│   │   │   ├── userRoutes.js
+│   │   │   ├── organizationRoutes.js
+│   │   │   ├── repositoryRoutes.js
+│   │   │   ├── webhookRoutes.js
+│   │   │   └── intelligenceRoutes.js
+│   │   └── tests/
+│   │       └── devpulse.test.js           # Node test runner & Supertest suite
+│   ├── package.json
+│   ├── .env.example
+│   └── .env
+│
+├── frontend/                              # React 19 + TypeScript + Vite SPA
+│   ├── src/
+│   │   ├── api/devpulse.ts                # Typed API client & DTO interfaces
+│   │   ├── hooks/useDevPulse.ts           # Server status hook & fallback dataset
+│   │   ├── components/                    # LandingPage, AuthPage, WorkspaceApp, Charts
 │   │   ├── App.tsx
 │   │   └── main.tsx
 │   ├── package.json
 │   └── vite.config.ts
 │
-├── docs/                        # Modular Project Documentation
-│   ├── README.md
-│   ├── architecture.md
-│   ├── setup-and-installation.md
-│   ├── backend-packages.md
-│   ├── api-reference.md
-│   ├── database.md
-│   ├── migration-guide.md
-│   ├── frontend.md
-│   └── changelog.md
-│
-├── docker-compose.yml           # Local PostgreSQL 17 Service
-└── README.md
+├── docs/                                  # Modular Documentation
+├── docker-compose.yml                     # PostgreSQL 17 + Redis 7 services
+└── DOCS.md
 ```
