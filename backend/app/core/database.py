@@ -277,6 +277,7 @@ def build_database_runtime(settings: Settings) -> DatabaseRuntime:
     else:
         engine = create_engine(
             sa_url,
+            connect_args={"connect_timeout": 5},
             pool_size=15,
             max_overflow=10,
             pool_timeout=10,
