@@ -1,5 +1,5 @@
 import React from 'react';
-import type { InboxItem } from '../api/devpulse';
+import type { InboxItem } from '../api/devnest';
 
 interface SeriesPoint {
   date: string;
@@ -45,10 +45,10 @@ export const VelocityChart: React.FC<{ data: SeriesPoint[] }> = ({ data }) => {
     <div className="chart-wrapper">
       <div className="chart-legend">
         <span className="legend-item">
-          <span className="dot dot-indigo" /> PR Cycle Time (hours)
+          <span className="dot dot-primary" /> PR Cycle Time (hours)
         </span>
         <span className="legend-item">
-          <span className="dot dot-emerald" /> First Review Latency (hours)
+          <span className="dot dot-secondary" /> First Review Latency (hours)
         </span>
       </div>
       <svg viewBox={`0 0 ${width} ${height}`} className="svg-chart">
@@ -62,25 +62,41 @@ export const VelocityChart: React.FC<{ data: SeriesPoint[] }> = ({ data }) => {
                 y1={y}
                 x2={width - padRight}
                 y2={y}
-                stroke="rgba(148,163,184,0.14)"
+                stroke="var(--chart-grid, rgba(15,23,42,0.08))"
                 strokeDasharray="3 3"
               />
-              <text x={6} y={y + 4} fill="#94a3b8" fontSize="10">
+              <text x={6} y={y + 4} fill="var(--chart-axis, #64748b)" fontSize="10">
                 {label}
               </text>
             </g>
           );
         })}
 
-        <path d={cyclePath} fill="none" stroke="#6366f1" strokeWidth="2.5" />
-        <path d={reviewPath} fill="none" stroke="#10b981" strokeWidth="2.5" />
+        <path d={cyclePath} fill="none" stroke="var(--chart-line-1, #0f172a)" strokeWidth="2.2" />
+        <path
+          d={reviewPath}
+          fill="none"
+          stroke="var(--chart-line-2, #64748b)"
+          strokeWidth="2"
+          strokeDasharray="5 3"
+        />
 
         {data.map((d, i) => (
           <g key={d.date}>
-            <circle cx={toX(i)} cy={toY(d.pr_cycle_time_hours)} r="3.5" fill="#6366f1">
+            <circle
+              cx={toX(i)}
+              cy={toY(d.pr_cycle_time_hours)}
+              r="3.2"
+              fill="var(--chart-line-1, #0f172a)"
+            >
               <title>{`${d.date}: Cycle Time ${d.pr_cycle_time_hours}h`}</title>
             </circle>
-            <circle cx={toX(i)} cy={toY(d.review_latency_hours)} r="3.5" fill="#10b981">
+            <circle
+              cx={toX(i)}
+              cy={toY(d.review_latency_hours)}
+              r="3.2"
+              fill="var(--chart-line-2, #64748b)"
+            >
               <title>{`${d.date}: Review Latency ${d.review_latency_hours}h`}</title>
             </circle>
             {i % 2 === 0 && (
@@ -88,7 +104,7 @@ export const VelocityChart: React.FC<{ data: SeriesPoint[] }> = ({ data }) => {
                 x={toX(i)}
                 y={height - 10}
                 textAnchor="middle"
-                fill="#94a3b8"
+                fill="var(--chart-axis, #64748b)"
                 fontSize="10"
               >
                 {d.date.slice(5)}
@@ -120,7 +136,7 @@ export const CommitsBarChart: React.FC<{ data: SeriesPoint[] }> = ({ data }) => 
     <div className="chart-wrapper">
       <div className="chart-legend">
         <span className="legend-item">
-          <span className="dot dot-cyan" /> Daily Commit Activity & CI Pass Rate
+          <span className="dot dot-primary" /> Daily Commit Activity & CI Pass Rate
         </span>
       </div>
       <svg viewBox={`0 0 ${width} ${height}`} className="svg-chart">
@@ -136,7 +152,7 @@ export const CommitsBarChart: React.FC<{ data: SeriesPoint[] }> = ({ data }) => 
                 width={barW}
                 height={barH}
                 rx={4}
-                fill="url(#barGrad)"
+                fill="url(#barGradNeutral)"
               >
                 <title>{`${d.date}: ${d.commits_count} commits • CI ${d.ci_reliability_pct}%`}</title>
               </rect>
@@ -145,7 +161,7 @@ export const CommitsBarChart: React.FC<{ data: SeriesPoint[] }> = ({ data }) => 
                   x={x + barW / 2}
                   y={height - 8}
                   textAnchor="middle"
-                  fill="#94a3b8"
+                  fill="var(--chart-axis, #64748b)"
                   fontSize="10"
                 >
                   {d.date.slice(5)}
@@ -155,9 +171,9 @@ export const CommitsBarChart: React.FC<{ data: SeriesPoint[] }> = ({ data }) => 
           );
         })}
         <defs>
-          <linearGradient id="barGrad" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stopColor="#38bdf8" />
-            <stop offset="100%" stopColor="#6366f1" />
+          <linearGradient id="barGradNeutral" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stopColor="var(--chart-bar-start, #334155)" />
+            <stop offset="100%" stopColor="var(--chart-bar-end, #0f172a)" />
           </linearGradient>
         </defs>
       </svg>
@@ -168,11 +184,11 @@ export const CommitsBarChart: React.FC<{ data: SeriesPoint[] }> = ({ data }) => 
 export const PriorityBreakdownBar: React.FC<{ item: InboxItem }> = ({ item }) => {
   const total = Math.max(1, item.priority_score);
   const factors = [
-    { label: 'Urgency', val: item.urgency_score, color: '#ef4444' },
-    { label: 'Age Weight', val: item.age_weight, color: '#f59e0b' },
-    { label: 'Assignment', val: item.direct_assignment_score, color: '#3b82f6' },
-    { label: 'Blocking', val: item.blocking_factor, color: '#a855f7' },
-    { label: 'Repo Weight', val: item.repo_weight, color: '#10b981' },
+    { label: 'Urgency', val: item.urgency_score, color: 'var(--chart-f1, #0f172a)' },
+    { label: 'Age Weight', val: item.age_weight, color: 'var(--chart-f2, #334155)' },
+    { label: 'Assignment', val: item.direct_assignment_score, color: 'var(--chart-f3, #475569)' },
+    { label: 'Blocking', val: item.blocking_factor, color: 'var(--chart-f4, #64748b)' },
+    { label: 'Repo Weight', val: item.repo_weight, color: 'var(--chart-f5, #94a3b8)' },
   ];
 
   return (

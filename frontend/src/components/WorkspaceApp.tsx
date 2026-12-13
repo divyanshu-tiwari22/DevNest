@@ -12,7 +12,8 @@ import type {
   DashboardData,
   RepoAnalyticsData,
   Member,
-} from '../api/devpulse';
+  GitHubStatusData,
+} from '../api/devnest';
 import {
   VelocityChart,
   CommitsBarChart,
@@ -28,6 +29,7 @@ import {
   BellIcon,
   SearchIcon,
   PlusIcon,
+  TrashIcon,
   LogOutIcon,
   RefreshIcon,
   PriorityIcon,
@@ -48,7 +50,9 @@ interface WorkspaceAppProps {
   user: User;
   token: string | null;
   online: boolean;
+  loadingSync?: boolean;
   cacheMode: string;
+  githubStatus?: GitHubStatusData | null;
   activeOrg: Organization;
   orgs: Organization[];
   onSelectOrg: (org: Organization) => void;
@@ -68,15 +72,32 @@ interface WorkspaceAppProps {
   onToggleTheme?: () => void;
   onLogout: () => void;
   onSyncWorkspace: () => void;
+  onImportGitHubRepos?: (githubUsername?: string) => Promise<void> | void;
+  onDeleteRepo?: (repo: Repository) => Promise<void> | void;
+  onUpdateProfile?: (updates: {
+    name?: string;
+    github_username?: string;
+    github_token?: string;
+  }) => Promise<void> | void;
   onTestCacheHit: () => void;
   onInvalidateCache: () => void;
   onInboxAction: (item: InboxItem, action: 'read' | 'unread' | 'snooze' | 'resolve') => void;
   onRecomputeInbox: () => void;
-  onConnectRepo: (data: { full_name: string; description: string; language: string; importance: number }) => void;
+  onConnectRepo: (data: {
+    full_name: string;
+    description: string;
+    language: string;
+    importance: number;
+  }) => Promise<void> | void;
   onSyncRepo: (repo: Repository) => void;
   onCreateIssue: (data: { title: string; body: string; labels: string }) => void;
   onToggleIssueState: (issue: Issue) => void;
-  onSimulateWebhook: (data: { event_type: string; action: string; title: string; duplicate: boolean }) => void;
+  onSimulateWebhook: (data: {
+    event_type: string;
+    action: string;
+    title: string;
+    duplicate: boolean;
+  }) => void;
   webhookResult: {
     status: string;
     idempotent: boolean;
@@ -84,7 +105,12 @@ interface WorkspaceAppProps {
     delivery_id: string;
     message: string;
   } | null;
-  onCreateTask: (data: { title: string; description: string; priority: 'low' | 'medium' | 'high' | 'urgent'; due_at: string }) => void;
+  onCreateTask: (data: {
+    title: string;
+    description: string;
+    priority: 'low' | 'medium' | 'high' | 'urgent';
+    due_at: string;
+  }) => void;
   onUpdateTaskStatus: (task: TaskItem, status: 'todo' | 'in_progress' | 'blocked' | 'done') => void;
   onDeleteTask: (id: number) => void;
   onTriggerJob: (jobType: string, simulateFail: boolean) => void;
@@ -111,23 +137,39 @@ export type WorkspaceView =
   | 'reports'
   | 'workers';
 
-interface ActivityItem {
-  id: string;
-  type: 'commit' | 'pr' | 'issue' | 'review';
-  repo: string;
-  title: string;
-  meta: string;
-  sha?: string;
-  branch?: string;
-  diff?: string;
-  timeAgo: string;
-  actionPill?: string;
+function formatRelativeTime(isoString?: string): string {
+  if (!isoString) return 'Recently';
+  const ts = new Date(isoString).getTime();
+  if (Number.isNaN(ts)) return 'Recently';
+  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diffSec < 60) return 'just now';
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h ago`;
+  const diffDays = Math.floor(diffHr / 24);
+  if (diffDays < 30) return `${diffDays}d ago`;
+  return new Date(ts).toLocaleDateString('en-US', {
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+  });
+}
+
+function formatLineCount(n: number): string {
+  const abs = Math.abs(n);
+  if (abs >= 1000) {
+    return `${(n / 1000).toFixed(1)}k`;
+  }
+  return String(n);
 }
 
 export const WorkspaceApp: React.FC<WorkspaceAppProps> = ({
   user,
   online,
+  loadingSync = false,
   cacheMode,
+  githubStatus,
   activeOrg,
   orgs,
   onSelectOrg,
@@ -147,6 +189,9 @@ export const WorkspaceApp: React.FC<WorkspaceAppProps> = ({
   onLogout,
   onGoToLanding,
   onSyncWorkspace,
+  onImportGitHubRepos,
+  onDeleteRepo,
+  onUpdateProfile,
   onTestCacheHit,
   onInvalidateCache,
   onInboxAction,
@@ -176,169 +221,63 @@ export const WorkspaceApp: React.FC<WorkspaceAppProps> = ({
   const [issueFilter, setIssueFilter] = useState<'all' | 'open' | 'closed' | 'bug' | 'security'>('all');
   const [selectedHeatmapCell, setSelectedHeatmapCell] = useState<{ date: string; count: number } | null>(null);
 
-  // Modals & Forms
+  // Connect Repo Modal State
   const [newRepoForm, setNewRepoForm] = useState({
     full_name: '',
     description: '',
-    language: 'TypeScript',
-    importance: 18,
+    language: '',
+    importance: 20,
   });
+  const [connectingRepo, setConnectingRepo] = useState<boolean>(false);
+  const [connectRepoError, setConnectRepoError] = useState<string>('');
 
+  // Create Issue Modal State
   const [newIssueForm, setNewIssueForm] = useState({
     title: '',
     body: '',
-    labels: 'bug,frontend',
+    labels: 'bug,backend',
   });
 
+  // Webhook Simulator State
   const [webhookSimForm, setWebhookSimForm] = useState({
     event_type: 'workflow_run',
     action: 'failed',
-    title: 'CI Pipeline: integration-tests failed on main',
+    title: 'CI Pipeline check failed on main',
     duplicate: false,
   });
 
+  // Member State
   const [newMemberForm, setNewMemberForm] = useState({
     username: '',
     role: 'member' as 'owner' | 'admin' | 'member',
   });
 
-  // Selected Repository
+  // Editable GitHub Profile & PAT State
+  const [nameDraft, setNameDraft] = useState<string | null>(null);
+  const [githubUsernameDraft, setGithubUsernameDraft] = useState<string | null>(null);
+  const [patDraft, setPatDraft] = useState<string>('');
+  const [savingProfile, setSavingProfile] = useState<boolean>(false);
+  const [profileFeedback, setProfileFeedback] = useState<string>('');
+
+  const githubHandle = user?.github_username || user?.username || '';
+  const profileName = nameDraft ?? user?.name ?? '';
+  const profileGithub = githubUsernameDraft ?? githubHandle;
+  const displayName = user?.name || user?.username || 'Developer';
+  const userInitials = displayName.slice(0, 2).toUpperCase();
+
   const selectedRepo = useMemo(
-    () => repos.find((r) => r.id === selectedRepoId) || repos[0] || { id: 1, full_name: 'alex-dev/devpulse-api' },
+    () => repos.find((r) => r.id === selectedRepoId) || repos[0] || null,
     [repos, selectedRepoId]
   );
 
-  // Generate 16-Week Contribution Heatmap Matrix (16 cols x 7 rows = 112 cells)
-  const heatmapData = useMemo(() => {
-    const weeks: Array<Array<{ date: string; count: number; level: 0 | 1 | 2 | 3 | 4 }>> = [];
-    const now = new Date();
-    // 16 weeks * 7 days = 112 days
-    const totalDays = 112;
-    const allDays: Array<{ date: string; count: number; level: 0 | 1 | 2 | 3 | 4 }> = [];
-
-    // Deterministic pseudo-random seed sequence based on dates
-    for (let i = totalDays - 1; i >= 0; i--) {
-      const d = new Date(now.getTime() - i * 86400000);
-      const dayOfWeek = d.getDay(); // 0 is Sun, 6 is Sat
-      const isWeekend = dayOfWeek === 0 || dayOfWeek === 6;
-
-      // Current active streak: last 14 days always have contributions
-      const isRecentStreak = i <= 14;
-
-      let count = 0;
-      if (isRecentStreak) {
-        count = ((i * 3 + dayOfWeek * 2) % 7) + 2; // 2 to 8
-      } else if (isWeekend) {
-        count = (i % 4 === 0) ? ((i * 2) % 3) : 0; // 0 to 2
-      } else {
-        const pattern = (i * 7 + dayOfWeek * 13) % 11;
-        count = pattern > 2 ? pattern - 1 : 0; // 0 to 9
-      }
-
-      let level: 0 | 1 | 2 | 3 | 4 = 0;
-      if (count > 0 && count <= 2) level = 1;
-      else if (count >= 3 && count <= 5) level = 2;
-      else if (count >= 6 && count <= 8) level = 3;
-      else if (count > 8) level = 4;
-
-      const dateStr = d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
-      allDays.push({ date: dateStr, count, level });
-    }
-
-    // Chunk into 16 weeks (7 days each)
-    for (let w = 0; w < 16; w++) {
-      weeks.push(allDays.slice(w * 7, (w + 1) * 7));
-    }
-    return { weeks, allDays };
-  }, []);
-
-  const totalHeatmapContributions = useMemo(() => {
-    return heatmapData.allDays.reduce((acc, curr) => acc + curr.count, 0);
-  }, [heatmapData]);
-
-  // Compiled Chronological Activity Feed
-  const compiledActivities: ActivityItem[] = useMemo(() => {
-    const list: ActivityItem[] = [
-      {
-        id: 'act-1',
-        type: 'commit',
-        repo: 'alex-dev/devpulse-api',
-        title: 'feat(webhooks): enforce delivery_id idempotency & HMAC verification',
-        meta: 'Pushed to main branch',
-        sha: 'a81f3e2',
-        branch: 'main',
-        timeAgo: '2 hours ago',
-      },
-      {
-        id: 'act-2',
-        type: 'pr',
-        repo: 'alex-dev/devpulse-api',
-        title: 'perf(cache): implement Redis cache-aside for /dashboard with 60s TTL',
-        meta: 'Merged into main',
-        diff: '+198 / -21',
-        timeAgo: '4 hours ago',
-        actionPill: 'Merged',
-      },
-      {
-        id: 'act-3',
-        type: 'issue',
-        repo: 'alex-dev/devpulse-api',
-        title: 'Setup PostgreSQL 17 schemas and GORM foreign keys',
-        meta: 'Closed issue #88',
-        timeAgo: '7 hours ago',
-        actionPill: 'Closed',
-      },
-      {
-        id: 'act-4',
-        type: 'commit',
-        repo: 'alex-dev/devpulse-web',
-        title: 'refactor(ui): streamline GitHub activity compilation & progress metrics',
-        meta: 'Pushed to main branch',
-        sha: '4c9d10e',
-        branch: 'main',
-        timeAgo: '9 hours ago',
-      },
-      {
-        id: 'act-5',
-        type: 'pr',
-        repo: 'alex-dev/devpulse-api',
-        title: 'feat(webhooks): unique delivery_id idempotency',
-        meta: 'Opened PR #112',
-        diff: '+312 / -44',
-        timeAgo: '16 hours ago',
-        actionPill: 'In Review',
-      },
-      {
-        id: 'act-6',
-        type: 'review',
-        repo: 'alex-dev/devpulse-web',
-        title: 'Approved PR #95: perf: cache-aside layer with auto-invalidation',
-        meta: 'Completed code review',
-        timeAgo: '18 hours ago',
-        actionPill: 'Approved',
-      },
-      {
-        id: 'act-7',
-        type: 'commit',
-        repo: 'alex-dev/worker-runtime',
-        title: 'fix(worker): exponential backoff jitter on secondary rate limits',
-        meta: 'Pushed to main branch',
-        sha: '9e3c88a',
-        branch: 'main',
-        timeAgo: '1 day ago',
-      },
-      {
-        id: 'act-8',
-        type: 'issue',
-        repo: 'alex-dev/devpulse-api',
-        title: 'Fix API 500 on repository member list pagination',
-        meta: 'Opened issue #101',
-        timeAgo: '1 day ago',
-        actionPill: 'Open',
-      },
-    ];
-    return list;
-  }, []);
+  const stats = dashboard.progress_stats;
+  const heatmapWeeks = dashboard.heatmap || [];
+  const totalHeatmapContributions = stats.total_contributions_16w;
+  const compiledActivities = useMemo(
+    () => dashboard.activity_feed || [],
+    [dashboard.activity_feed]
+  );
+  const repoCommitCounts = dashboard.repo_commit_counts || {};
 
   const filteredActivities = useMemo(() => {
     return compiledActivities.filter((act) => {
@@ -346,9 +285,9 @@ export const WorkspaceApp: React.FC<WorkspaceAppProps> = ({
       if (globalSearch.trim()) {
         const q = globalSearch.toLowerCase();
         return (
-          act.title.toLowerCase().includes(q) ||
-          act.repo.toLowerCase().includes(q) ||
-          (act.sha && act.sha.toLowerCase().includes(q))
+          (act.title || '').toLowerCase().includes(q) ||
+          (act.repo || '').toLowerCase().includes(q) ||
+          (act.sha ? act.sha.toLowerCase().includes(q) : false)
         );
       }
       return true;
@@ -362,7 +301,10 @@ export const WorkspaceApp: React.FC<WorkspaceAppProps> = ({
       if (prFilter === 'failing' && p.ci_state !== 'failure') return false;
       if (globalSearch.trim()) {
         const q = globalSearch.toLowerCase();
-        return p.title.toLowerCase().includes(q) || p.author_login.toLowerCase().includes(q);
+        return (
+          (p.title || '').toLowerCase().includes(q) ||
+          (p.author_login || '').toLowerCase().includes(q)
+        );
       }
       return true;
     });
@@ -376,45 +318,42 @@ export const WorkspaceApp: React.FC<WorkspaceAppProps> = ({
       if (issueFilter === 'security' && i.ai_category !== 'security') return false;
       if (globalSearch.trim()) {
         const q = globalSearch.toLowerCase();
-        return i.title.toLowerCase().includes(q) || i.labels.toLowerCase().includes(q);
+        return (
+          (i.title || '').toLowerCase().includes(q) ||
+          (i.labels || '').toLowerCase().includes(q)
+        );
       }
       return true;
     });
   }, [issues, issueFilter, globalSearch]);
 
-  // Total lines of code compiled across PRs
-  const totalAdditions = useMemo(() => prs.reduce((sum, p) => sum + (p.additions || 0), 0) + 12400, [prs]);
-  const totalDeletions = useMemo(() => prs.reduce((sum, p) => sum + (p.deletions || 0), 0) + 3120, [prs]);
-
   const unreadNotifCount = notifications.filter((n) => !n.read_at).length;
 
-  // Language color mapper
-  const getLanguageColor = (lang: string) => {
-    switch (lang.toLowerCase()) {
-      case 'go':
-        return '#00ADD8';
-      case 'typescript':
-        return '#3178C6';
-      case 'python':
-        return '#3572A5';
-      case 'rust':
-        return '#dea584';
-      default:
-        return '#2563EB';
-    }
+  const localRemoteUnconnected = useMemo(() => {
+    const localFull = githubStatus?.local_git_remote;
+    if (!localFull) return null;
+    const exists = repos.some(
+      (r) => r.full_name.toLowerCase() === localFull.toLowerCase()
+    );
+    return exists ? null : localFull;
+  }, [githubStatus?.local_git_remote, repos]);
+
+  const getLanguageColor = () => {
+    return 'var(--text-muted)';
   };
+
+  const netLoc = stats.total_additions - stats.total_deletions;
 
   return (
     <div className="ws-app-root">
       {/* ==================== 1. WORKSPACE TOPBAR ==================== */}
       <header className="ws-topbar">
         <div className="ws-topbar-left">
-          {/* Sidebar Toggle */}
           <button
             className="ws-app-switcher"
-            title={sidebarCollapsed ? 'Unfold navigation' : 'Fold navigation'}
+            title={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
             onClick={() => setSidebarCollapsed(!sidebarCollapsed)}
-            aria-label={sidebarCollapsed ? 'Unfold navigation' : 'Fold navigation'}
+            aria-label={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
           >
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
               <rect x="3" y="3" width="7" height="7" rx="1.5" />
@@ -424,20 +363,24 @@ export const WorkspaceApp: React.FC<WorkspaceAppProps> = ({
             </svg>
           </button>
 
-          {/* DevPulse Logo */}
           <div
             className="ws-brand-title"
             onClick={onGoToLanding || (() => setActiveView('overview'))}
-            title="DevPulse Home / Return to Landing Page"
+            title="DevNest Home / Return to Landing Page"
           >
             <svg width="22" height="22" viewBox="0 0 32 32" fill="none">
-              <rect x="2" y="2" width="28" height="28" rx="8" fill="#2563EB" />
-              <path d="M8 16h4l3-6 4 12 3-6h6" stroke="#ffffff" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" />
+              <rect x="2" y="2" width="28" height="28" rx="8" className="dn-logo-rect" />
+              <path
+                d="M8 16h4l3-6 4 12 3-6h6"
+                stroke="#ffffff"
+                strokeWidth="2.5"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
             </svg>
-            <span>DevPulse</span>
+            <span>DevNest</span>
           </div>
 
-          {/* Topbar Nav Links */}
           <div className="ws-topbar-nav">
             <button
               className={`ws-nav-dropdown ${activeView === 'overview' ? 'active' : ''}`}
@@ -467,39 +410,40 @@ export const WorkspaceApp: React.FC<WorkspaceAppProps> = ({
               <span>Progress Analytics</span>
             </button>
 
-            {/* Repository Filter Switcher */}
             <div style={{ display: 'flex', alignItems: 'center', marginLeft: '6px' }}>
               <select
                 className="ws-nav-dropdown"
                 style={{ outline: 'none', border: 'none', cursor: 'pointer', background: 'transparent' }}
                 value={selectedRepoId}
                 onChange={(e) => onSelectRepoId(Number(e.target.value))}
-                title="Filter by connected GitHub repository"
+                title="Select active repository for PRs, issues, and analytics"
+                disabled={repos.length === 0}
               >
-                {repos.map((r) => (
-                  <option key={r.id} value={r.id}>
-                    {r.name}
-                  </option>
-                ))}
+                {repos.length === 0 ? (
+                  <option value={0}>No repos connected</option>
+                ) : (
+                  repos.map((r) => (
+                    <option key={r.id} value={r.id}>
+                      {r.name}
+                    </option>
+                  ))
+                )}
               </select>
             </div>
           </div>
         </div>
 
-        {/* Topbar Right */}
         <div className="ws-topbar-right">
-          {/* Telemetry Status Pill */}
           <div
             className="ws-cache-badge"
-            title={`Telemetry: ${online ? 'Connected to GitHub backend' : 'Local simulation'} | Mode: ${cacheMode}`}
+            title={`Backend: ${online ? 'Connected' : 'Offline'} | Cache Mode: ${cacheMode}`}
           >
             <span className={`ws-cache-dot ${online ? '' : 'miss'}`} />
-            <span>{online ? 'GitHub Synced' : 'Simulation'}</span>
+            <span>{online ? (loadingSync ? 'Syncing...' : 'Live Backend') : 'Offline'}</span>
           </div>
 
-          {/* Search Input */}
           <div className="ws-search-bar">
-            <SearchIcon size={14} color="#64748b" />
+            <SearchIcon size={14} className="ws-muted-icon" />
             <input
               type="text"
               className="ws-search-input"
@@ -509,22 +453,24 @@ export const WorkspaceApp: React.FC<WorkspaceAppProps> = ({
             />
           </div>
 
-          {/* 1-Click Sync Button */}
-          <button className="ws-icon-btn" title="Sync GitHub Activity" onClick={onSyncWorkspace}>
+          <button
+            className="ws-icon-btn"
+            title="Refresh Dashboard Telemetry"
+            onClick={onSyncWorkspace}
+            disabled={loadingSync}
+          >
             <RefreshIcon size={15} />
           </button>
 
-          {/* Notification Bell */}
           <button
             className="ws-icon-btn"
-            title="Notifications"
+            title="Priority Signals & Notifications"
             onClick={() => setActiveView('signals')}
           >
             <BellIcon size={16} />
             {unreadNotifCount > 0 && <span className="ws-notif-dot" />}
           </button>
 
-          {/* Light / Dark Mode Toggle */}
           {onToggleTheme && (
             <button
               type="button"
@@ -537,40 +483,46 @@ export const WorkspaceApp: React.FC<WorkspaceAppProps> = ({
             </button>
           )}
 
-          {/* User Profile Avatar */}
           <div style={{ position: 'relative' }}>
             <button
               className="ws-avatar-btn"
               onClick={() => setShowUserMenu(!showUserMenu)}
-              title={`${user?.name || user?.username || 'User'} (@${user?.github_username || user?.username || 'user'})`}
+              title={`${displayName} (@${githubHandle})`}
             >
-              {(user?.name || user?.username || 'AR').slice(0, 2).toUpperCase()}
+              {userInitials}
             </button>
 
             {showUserMenu && (
               <div className="ws-popover">
-                <div className="ws-popover-user-name">
-                  {user?.name || user?.username || 'Alex Rivera'}
-                </div>
+                <div className="ws-popover-user-name">{displayName}</div>
                 <div className="ws-popover-meta">
-                  @{user?.github_username || user?.username || 'alex-dev'} • GitHub Developer
+                  @{githubHandle} • {user.email}
                 </div>
-                <div style={{ fontSize: '11px', color: '#2563eb', marginBottom: '10px' }}>
+                <div style={{ fontSize: '11px', color: 'var(--text-muted)', marginBottom: '10px' }}>
                   Workspace: {activeOrg?.name || 'Primary Workspace'}
                 </div>
                 <hr style={{ border: 'none', borderTop: '1px solid var(--border-subtle)', margin: '8px 0' }} />
                 {onToggleTheme && (
                   <button
                     className="ws-popover-item"
-                    onClick={() => {
-                      onToggleTheme();
-                    }}
+                    onClick={() => onToggleTheme()}
                     style={{ marginBottom: '4px' }}
                   >
                     {theme === 'dark' ? <SunIcon size={14} /> : <MoonIcon size={14} />}
                     <span>{theme === 'dark' ? 'Light Mode' : 'Dark Mode'}</span>
                   </button>
                 )}
+                <button
+                  className="ws-popover-item"
+                  onClick={() => {
+                    setShowUserMenu(false);
+                    setActiveView('settings');
+                  }}
+                  style={{ marginBottom: '4px' }}
+                >
+                  <SettingsIcon size={14} />
+                  <span>GitHub & Profile Settings</span>
+                </button>
                 <button
                   className="ws-popover-item"
                   onClick={() => {
@@ -598,9 +550,8 @@ export const WorkspaceApp: React.FC<WorkspaceAppProps> = ({
         </div>
       </header>
 
-      {/* ==================== 2. WORKSPACE BODY (SIDEBAR + MAIN) ==================== */}
+      {/* ==================== 2. WORKSPACE BODY ==================== */}
       <div className="ws-body">
-        {/* Left Sidebar */}
         <aside className={`ws-sidebar ${sidebarCollapsed ? 'collapsed' : ''}`}>
           {sidebarCollapsed ? (
             <div className="ws-sidebar-collapsed-icons">
@@ -611,7 +562,6 @@ export const WorkspaceApp: React.FC<WorkspaceAppProps> = ({
               >
                 <CodeIcon size={18} />
               </button>
-
               <button
                 className={`ws-icon-nav-btn ${activeView === 'prs' ? 'active' : ''}`}
                 onClick={() => setActiveView('prs')}
@@ -619,7 +569,6 @@ export const WorkspaceApp: React.FC<WorkspaceAppProps> = ({
               >
                 <PullRequestIcon size={18} />
               </button>
-
               <button
                 className={`ws-icon-nav-btn ${activeView === 'issues' ? 'active' : ''}`}
                 onClick={() => setActiveView('issues')}
@@ -627,7 +576,6 @@ export const WorkspaceApp: React.FC<WorkspaceAppProps> = ({
               >
                 <BugIcon size={18} />
               </button>
-
               <button
                 className={`ws-icon-nav-btn ${activeView === 'analytics' ? 'active' : ''}`}
                 onClick={() => setActiveView('analytics')}
@@ -635,7 +583,6 @@ export const WorkspaceApp: React.FC<WorkspaceAppProps> = ({
               >
                 <ReportsIcon size={18} />
               </button>
-
               <button
                 className={`ws-icon-nav-btn ${activeView === 'signals' ? 'active' : ''}`}
                 onClick={() => setActiveView('signals')}
@@ -643,7 +590,6 @@ export const WorkspaceApp: React.FC<WorkspaceAppProps> = ({
               >
                 <InboxIcon size={18} />
               </button>
-
               <button
                 className={`ws-icon-nav-btn ${activeView === 'repos' ? 'active' : ''}`}
                 onClick={() => setActiveView('repos')}
@@ -651,7 +597,6 @@ export const WorkspaceApp: React.FC<WorkspaceAppProps> = ({
               >
                 <GithubIcon size={18} />
               </button>
-
               <button
                 className={`ws-icon-nav-btn ${activeView === 'settings' ? 'active' : ''}`}
                 onClick={() => setActiveView('settings')}
@@ -662,18 +607,18 @@ export const WorkspaceApp: React.FC<WorkspaceAppProps> = ({
             </div>
           ) : (
             <>
-              {/* GitHub Profile Section Badge */}
               <div className="ws-project-badge">
                 <div className="ws-project-avatar">
                   <GithubIcon size={18} color="#ffffff" />
                 </div>
                 <div style={{ overflow: 'hidden' }}>
-                  <div className="ws-project-name">@{user?.github_username || user?.username || 'alex-dev'}</div>
-                  <div className="ws-project-sub">{repos.length} Repositories Connected</div>
+                  <div className="ws-project-name">@{githubHandle}</div>
+                  <div className="ws-project-sub">
+                    {repos.length} {repos.length === 1 ? 'Repository' : 'Repositories'} Connected
+                  </div>
                 </div>
               </div>
 
-              {/* Sidebar Navigation */}
               <div style={{ display: 'flex', flexDirection: 'column', flex: 1 }}>
                 <div className="ws-sidebar-section-label">Activity & Progress</div>
 
@@ -709,7 +654,9 @@ export const WorkspaceApp: React.FC<WorkspaceAppProps> = ({
                   <span>Progress Analytics</span>
                 </button>
 
-                <div className="ws-sidebar-section-label" style={{ marginTop: '16px' }}>Intelligence & Repos</div>
+                <div className="ws-sidebar-section-label" style={{ marginTop: '16px' }}>
+                  Intelligence & Repos
+                </div>
 
                 <button
                   className={`ws-menu-item ${activeView === 'signals' || activeView === 'inbox' ? 'active' : ''}`}
@@ -749,13 +696,12 @@ export const WorkspaceApp: React.FC<WorkspaceAppProps> = ({
 
         {/* ==================== 3. MAIN WORKSPACE CONTENT ==================== */}
         <main className="ws-content">
-          {/* Breadcrumb Header */}
           <div className="ws-content-header">
             <div className="ws-content-title-area">
               <div className="ws-breadcrumbs">
-                <span>GitHub Compilation</span>
+                <span>GitHub Activity</span>
                 <span>/</span>
-                <span>{selectedRepo.name}</span>
+                <span>{selectedRepo ? selectedRepo.full_name : activeOrg?.name || 'Workspace'}</span>
               </div>
               <h1 className="ws-page-title">
                 {activeView === 'overview' || activeView === 'board' || activeView === 'summary'
@@ -772,27 +718,43 @@ export const WorkspaceApp: React.FC<WorkspaceAppProps> = ({
                   ? 'Connected GitHub Repositories'
                   : activeView === 'webhooks'
                   ? 'Webhook Delivery & Ingestion'
-                  : 'Workspace & Cache Settings'}
+                  : 'GitHub Account & Cache Settings'}
               </h1>
             </div>
 
-            {/* Top Action Buttons */}
-            <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+            <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
+              {onImportGitHubRepos && (
+                <button
+                  className="lp-btn-demo"
+                  onClick={() => onImportGitHubRepos(githubHandle)}
+                  disabled={loadingSync}
+                  style={{ fontSize: '12.5px', padding: '6px 12px' }}
+                  title={`Import repositories for @${githubHandle}`}
+                >
+                  <GithubIcon size={14} />
+                  <span>Import @{githubHandle}</span>
+                </button>
+              )}
               <button
                 className="lp-btn-primary"
-                onClick={() => setShowConnectRepoModal(true)}
+                onClick={() => {
+                  setConnectRepoError('');
+                  setShowConnectRepoModal(true);
+                }}
                 style={{ fontSize: '12.5px', padding: '6px 14px' }}
               >
                 <PlusIcon size={14} />
                 <span>Connect Repo</span>
               </button>
-              <button
-                className="lp-btn-demo"
-                onClick={() => setShowNewIssueModal(true)}
-                style={{ fontSize: '12.5px', padding: '6px 14px' }}
-              >
-                <span>New Issue</span>
-              </button>
+              {selectedRepo && (
+                <button
+                  className="lp-btn-demo"
+                  onClick={() => setShowNewIssueModal(true)}
+                  style={{ fontSize: '12.5px', padding: '6px 12px' }}
+                >
+                  <span>New Issue</span>
+                </button>
+              )}
             </div>
           </div>
 
@@ -802,83 +764,177 @@ export const WorkspaceApp: React.FC<WorkspaceAppProps> = ({
               {/* GitHub Profile Banner */}
               <div className="ws-github-profile-banner">
                 <div className="ws-github-profile-left">
-                  <div className="ws-github-avatar-circle">
-                    {(user?.name || user?.username || 'AR').slice(0, 2).toUpperCase()}
-                  </div>
+                  <div className="ws-github-avatar-circle">{userInitials}</div>
                   <div>
                     <div className="ws-github-profile-title">
-                      <span>{user?.name || 'Alex Rivera'}</span>
-                      <span className="ws-github-badge">
+                      <span>{displayName}</span>
+                      <a
+                        href={
+                          githubStatus?.profile?.html_url || `https://github.com/${githubHandle}`
+                        }
+                        target="_blank"
+                        rel="noreferrer"
+                        className="ws-github-badge"
+                        style={{ textDecoration: 'none' }}
+                      >
                         <GithubIcon size={13} />
-                        @{user?.github_username || user?.username || 'alex-dev'}
-                      </span>
+                        @{githubHandle}
+                      </a>
                     </div>
                     <div className="ws-github-profile-meta">
-                      <span>{repos.length} Repositories Connected</span>
+                      <span>
+                        {repos.length} {repos.length === 1 ? 'Repository' : 'Repositories'} Connected
+                      </span>
                       <span>•</span>
-                      <span>{totalHeatmapContributions} Total Contributions Compiled</span>
+                      <span>{totalHeatmapContributions} Contributions (16w)</span>
                       <span>•</span>
-                      <span>14-Day Active Streak</span>
+                      <span>{stats.current_streak_days}-Day Current Streak</span>
+                      {githubStatus?.profile && (
+                        <>
+                          <span>•</span>
+                          <span>
+                            {githubStatus.profile.public_repos} Public GitHub Repos •{' '}
+                            {githubStatus.profile.followers} Followers
+                          </span>
+                        </>
+                      )}
                     </div>
                   </div>
                 </div>
 
-                <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
-                  <button className="lp-btn-primary" onClick={onSyncWorkspace} style={{ fontSize: '12.5px', padding: '6px 14px' }}>
+                <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
+                  {localRemoteUnconnected && (
+                    <button
+                      className="lp-btn-demo"
+                      onClick={() =>
+                        onConnectRepo({
+                          full_name: localRemoteUnconnected,
+                          description: '',
+                          language: '',
+                          importance: 25,
+                        })
+                      }
+                      style={{ fontSize: '12px', padding: '6px 12px' }}
+                    >
+                      <GitBranchIcon size={13} />
+                      <span>Connect {localRemoteUnconnected}</span>
+                    </button>
+                  )}
+                  <button
+                    className="lp-btn-primary"
+                    onClick={onSyncWorkspace}
+                    disabled={loadingSync}
+                    style={{ fontSize: '12.5px', padding: '6px 14px' }}
+                  >
                     <RefreshIcon size={14} />
-                    <span>Sync GitHub</span>
+                    <span>{loadingSync ? 'Syncing...' : 'Refresh Activity'}</span>
                   </button>
                 </div>
               </div>
 
-              {/* 4 Progress KPI Cards */}
+              {/* Empty Workspace Callout */}
+              {repos.length === 0 && (
+                <div className="ws-empty-state">
+                  <h3 className="ws-empty-state-title">
+                    Connect your GitHub repositories to start tracking real progress
+                  </h3>
+                  <p className="ws-empty-state-desc">
+                    Import all repositories under <strong>@{githubHandle}</strong> in one click, or connect any repository by owner/repo or GitHub URL (including private local checkouts).
+                  </p>
+                  <div style={{ display: 'flex', gap: '10px', justifyContent: 'center', flexWrap: 'wrap' }}>
+                    {onImportGitHubRepos && (
+                      <button
+                        className="lp-btn-primary"
+                        onClick={() => onImportGitHubRepos(githubHandle)}
+                        disabled={loadingSync}
+                      >
+                        <GithubIcon size={14} />
+                        <span>Import GitHub Repos (@{githubHandle})</span>
+                      </button>
+                    )}
+                    <button
+                      className="lp-btn-demo"
+                      onClick={() => {
+                        setConnectRepoError('');
+                        setShowConnectRepoModal(true);
+                      }}
+                    >
+                      <PlusIcon size={14} />
+                      <span>Connect Repository by Name / URL</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* 4 Real Progress KPI Cards */}
               <div className="ws-progress-kpi-grid">
                 <div className="ws-progress-kpi-card">
                   <div className="ws-progress-kpi-top">
-                    <div className="ws-progress-kpi-icon blue">
+                    <div className="ws-progress-kpi-icon">
                       <GitCommitIcon size={18} />
                     </div>
-                    <span className="ws-progress-kpi-pill positive">+18% this month</span>
+                    <span className="ws-progress-kpi-pill">
+                      {stats.commits_last_30d} in last 30d
+                    </span>
                   </div>
-                  <div className="ws-progress-kpi-val">186</div>
-                  <div className="ws-progress-kpi-label">Total Commits Shipped</div>
-                  <div className="ws-progress-kpi-sub">Across 3 active repositories</div>
+                  <div className="ws-progress-kpi-val">{stats.total_commits}</div>
+                  <div className="ws-progress-kpi-label">Total Commits Synced</div>
+                  <div className="ws-progress-kpi-sub">
+                    Across {repos.length} connected {repos.length === 1 ? 'repository' : 'repositories'}
+                  </div>
                 </div>
 
                 <div className="ws-progress-kpi-card">
                   <div className="ws-progress-kpi-top">
-                    <div className="ws-progress-kpi-icon purple">
+                    <div className="ws-progress-kpi-icon">
                       <PullRequestIcon size={18} />
                     </div>
-                    <span className="ws-progress-kpi-pill positive">92% merge rate</span>
+                    <span className="ws-progress-kpi-pill">
+                      {stats.total_prs > 0 ? `${stats.merge_rate_pct}% merge rate` : `${stats.open_prs} open`}
+                    </span>
                   </div>
-                  <div className="ws-progress-kpi-val">{prs.length + 18}</div>
-                  <div className="ws-progress-kpi-label">Merged Pull Requests</div>
-                  <div className="ws-progress-kpi-sub">Avg cycle turnaround: 4.8 hrs</div>
+                  <div className="ws-progress-kpi-val">{stats.total_prs}</div>
+                  <div className="ws-progress-kpi-label">Total Pull Requests</div>
+                  <div className="ws-progress-kpi-sub">
+                    {stats.merged_prs} merged •{' '}
+                    {stats.avg_pr_cycle_hours > 0
+                      ? `Avg cycle: ${stats.avg_pr_cycle_hours} hrs`
+                      : `${stats.open_prs} currently open`}
+                  </div>
                 </div>
 
                 <div className="ws-progress-kpi-card">
                   <div className="ws-progress-kpi-top">
-                    <div className="ws-progress-kpi-icon green">
+                    <div className="ws-progress-kpi-icon">
                       <GitBranchIcon size={18} />
                     </div>
-                    <span className="ws-progress-kpi-pill neutral">Net +10.4k LOC</span>
+                    <span className="ws-progress-kpi-pill">
+                      Net {netLoc >= 0 ? `+${formatLineCount(netLoc)}` : formatLineCount(netLoc)} LOC
+                    </span>
                   </div>
-                  <div className="ws-progress-kpi-val">+{Math.round(totalAdditions / 1000)}k / -{Math.round(totalDeletions / 1000)}k</div>
-                  <div className="ws-progress-kpi-label">Code Volume Shipped</div>
-                  <div className="ws-progress-kpi-sub">Additions & refactored lines</div>
+                  <div className="ws-progress-kpi-val">
+                    +{formatLineCount(stats.total_additions)} / -{formatLineCount(stats.total_deletions)}
+                  </div>
+                  <div className="ws-progress-kpi-label">Code Volume Compiled</div>
+                  <div className="ws-progress-kpi-sub">Additions & deletions from synced history</div>
                 </div>
 
                 <div className="ws-progress-kpi-card">
                   <div className="ws-progress-kpi-top">
-                    <div className="ws-progress-kpi-icon amber">
+                    <div className="ws-progress-kpi-icon">
                       <FlameIcon size={18} />
                     </div>
-                    <span className="ws-progress-kpi-pill positive">96.8% passing</span>
+                    <span className="ws-progress-kpi-pill">
+                      {stats.open_issues} open issues
+                    </span>
                   </div>
-                  <div className="ws-progress-kpi-val">96.8%</div>
+                  <div className="ws-progress-kpi-val">
+                    {repos.length > 0 ? `${stats.ci_reliability_pct}%` : '—'}
+                  </div>
                   <div className="ws-progress-kpi-label">CI Reliability Rate</div>
-                  <div className="ws-progress-kpi-sub">Automated pipeline test health</div>
+                  <div className="ws-progress-kpi-sub">
+                    {stats.closed_issues} resolved • {stats.total_issues} total issues synced
+                  </div>
                 </div>
               </div>
 
@@ -888,39 +944,42 @@ export const WorkspaceApp: React.FC<WorkspaceAppProps> = ({
                   <div className="ws-heatmap-title-group">
                     <span className="ws-heatmap-title">Contribution Activity Heatmap</span>
                     <span className="ws-heatmap-desc">
-                      {totalHeatmapContributions} contributions compiled across all repositories in the last 16 weeks
+                      {totalHeatmapContributions} contributions recorded across connected repositories in the last 16 weeks
                     </span>
                   </div>
                   <div className="ws-heatmap-stats-strip">
                     <div className="ws-heatmap-stat-item">
-                      <FlameIcon size={14} color="#ea580c" />
-                      <span>Current: <strong>14 days</strong></span>
+                      <FlameIcon size={14} className="ws-muted-icon" />
+                      <span>
+                        Current: <strong>{stats.current_streak_days} days</strong>
+                      </span>
                     </div>
                     <div className="ws-heatmap-stat-item">
-                      <span>Longest: <strong>26 days</strong></span>
+                      <span>
+                        Longest: <strong>{stats.longest_streak_days} days</strong>
+                      </span>
                     </div>
                     <div className="ws-heatmap-stat-item">
-                      <span>Daily Avg: <strong>3.8 commits</strong></span>
+                      <span>
+                        Daily Avg (30d): <strong>{stats.daily_avg_commits} commits</strong>
+                      </span>
                     </div>
                   </div>
                 </div>
 
-                {/* Heatmap Grid */}
                 <div className="ws-heatmap-scroll">
                   <div className="ws-heatmap-table">
-                    {/* Day of Week Labels */}
                     <div className="ws-heatmap-day-labels">
                       <span>Mon</span>
                       <span>Wed</span>
                       <span>Fri</span>
                     </div>
 
-                    {/* 16 Weeks Columns */}
-                    {heatmapData.weeks.map((week, wIdx) => (
+                    {heatmapWeeks.map((week, wIdx) => (
                       <div key={wIdx} className="ws-heatmap-week-col">
                         {week.map((day, dIdx) => (
                           <div
-                            key={dIdx}
+                            key={day.iso_date || dIdx}
                             className={`ws-heatmap-cell l${day.level}`}
                             onClick={() => setSelectedHeatmapCell(day)}
                             title={`${day.count} contributions on ${day.date}`}
@@ -931,7 +990,6 @@ export const WorkspaceApp: React.FC<WorkspaceAppProps> = ({
                   </div>
                 </div>
 
-                {/* Heatmap Footer Legend & Detail */}
                 <div className="ws-heatmap-footer">
                   {selectedHeatmapCell && (
                     <span style={{ marginRight: 'auto', fontWeight: 600, color: 'var(--text-primary)' }}>
@@ -948,50 +1006,48 @@ export const WorkspaceApp: React.FC<WorkspaceAppProps> = ({
                 </div>
               </div>
 
-              {/* Two-Column Section: AI Progress Digest & Recent Activity Stream */}
+              {/* Two-Column Section: Engineering Digest & Real Activity Stream */}
               <div className="ws-dashboard-two-col">
-                {/* Column 1: AI Engineering Progress Digest */}
                 <div className="ws-digest-card">
                   <div className="ws-digest-header">
-                    <span className="ws-digest-tag">AI Engineering Digest</span>
-                    <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>Updated 1h ago</span>
+                    <span className="ws-digest-tag">Engineering Telemetry Digest</span>
+                    <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
+                      Updated {formatRelativeTime(dashboard.ai_recap?.generated_at)}
+                    </span>
                   </div>
                   <div className="ws-digest-headline">
-                    High Velocity Sprint: Shipped Redis cache-aside architecture and hardened webhook delivery idempotency
+                    {dashboard.ai_recap?.headline || 'Connect a repository to compile insights'}
                   </div>
                   <div className="ws-digest-summary">
-                    Compilation shows sustained high output across Go and TypeScript services with zero regression bugs introduced.
+                    {dashboard.ai_recap?.summary || ''}
                   </div>
                   <div className="ws-digest-bullets">
-                    <div className="ws-digest-bullet">
-                      <span className="ws-digest-bullet-dot" />
-                      <span>Merged 8 pull requests across 3 repositories with automated CI pipelines passing.</span>
-                    </div>
-                    <div className="ws-digest-bullet">
-                      <span className="ws-digest-bullet-dot" />
-                      <span>Cut API P95 latency from 48ms to 1.8ms via Redis cache-aside implementation.</span>
-                    </div>
-                    <div className="ws-digest-bullet">
-                      <span className="ws-digest-bullet-dot" />
-                      <span>Maintained an unbroken 14-day contribution streak with 42 commits and 8 code reviews.</span>
-                    </div>
-                    <div className="ws-digest-bullet">
-                      <span className="ws-digest-bullet-dot" />
-                      <span>Resolved 4 high-priority backend issues including PostgreSQL schema migrations.</span>
-                    </div>
+                    {(dashboard.ai_recap?.highlights || []).map((line, idx) => (
+                      <div key={idx} className="ws-digest-bullet">
+                        <span className="ws-digest-bullet-dot" />
+                        <span>{line}</span>
+                      </div>
+                    ))}
                   </div>
                 </div>
 
-                {/* Column 2: Compiled Activity Stream */}
                 <div className="ws-activity-card">
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px' }}>
+                  <div
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      marginBottom: '12px',
+                    }}
+                  >
                     <div style={{ fontWeight: 700, fontSize: '15px', color: 'var(--text-primary)' }}>
-                      Compiled GitHub Activity
+                      Compiled GitHub Activity ({filteredActivities.length})
                     </div>
-                    <span style={{ fontSize: '12px', color: 'var(--text-muted)' }}>Live Stream</span>
+                    <span style={{ fontSize: '12px', color: 'var(--text-muted)' }}>
+                      Real Event Stream
+                    </span>
                   </div>
 
-                  {/* Filter Pills */}
                   <div className="ws-activity-filter-pills">
                     <button
                       className={`ws-activity-pill ${activityFilter === 'all' ? 'active' : ''}`}
@@ -1019,52 +1075,94 @@ export const WorkspaceApp: React.FC<WorkspaceAppProps> = ({
                     </button>
                   </div>
 
-                  {/* Activity Items List */}
                   <div className="ws-activity-list">
-                    {filteredActivities.map((act) => (
-                      <div key={act.id} className="ws-activity-item">
-                        <div className={`ws-activity-icon-box ${act.type}`}>
-                          {act.type === 'commit' ? (
-                            <GitCommitIcon size={14} />
-                          ) : act.type === 'pr' ? (
-                            <PullRequestIcon size={14} />
-                          ) : (
-                            <BugIcon size={14} />
-                          )}
-                        </div>
-                        <div className="ws-activity-content">
-                          <div className="ws-activity-top">
-                            <span className="ws-activity-repo">{act.repo}</span>
-                            <span className="ws-activity-time">{act.timeAgo}</span>
-                          </div>
-                          <div className="ws-activity-msg" title={act.title}>
-                            {act.title}
-                          </div>
-                          <div className="ws-activity-meta">
-                            {act.sha && <span className="ws-activity-sha">{act.sha}</span>}
-                            {act.branch && <span>branch: {act.branch}</span>}
-                            {act.diff && <span style={{ color: '#16a34a', fontWeight: 600 }}>{act.diff}</span>}
-                            {act.actionPill && (
-                              <span className="ws-filter-pill" style={{ padding: '1px 7px', fontSize: '10px' }}>
-                                {act.actionPill}
-                              </span>
+                    {filteredActivities.length === 0 ? (
+                      <div
+                        style={{
+                          padding: '24px 12px',
+                          textAlign: 'center',
+                          fontSize: '13px',
+                          color: 'var(--text-muted)',
+                        }}
+                      >
+                        No recorded commits, pull requests, or issues match this filter yet.
+                      </div>
+                    ) : (
+                      filteredActivities.map((act) => (
+                        <div key={act.id} className="ws-activity-item">
+                          <div className={`ws-activity-icon-box ${act.type}`}>
+                            {act.type === 'commit' ? (
+                              <GitCommitIcon size={14} />
+                            ) : act.type === 'pr' ? (
+                              <PullRequestIcon size={14} />
+                            ) : (
+                              <BugIcon size={14} />
                             )}
                           </div>
+                          <div className="ws-activity-content">
+                            <div className="ws-activity-top">
+                              <span className="ws-activity-repo">{act.repo}</span>
+                              <span className="ws-activity-time">
+                                {formatRelativeTime(act.timestamp)}
+                              </span>
+                            </div>
+                            <div className="ws-activity-msg" title={act.title}>
+                              {act.url ? (
+                                <a
+                                  href={act.url}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  style={{ color: 'inherit', textDecoration: 'none' }}
+                                >
+                                  {act.title}
+                                </a>
+                              ) : (
+                                act.title
+                              )}
+                            </div>
+                            <div className="ws-activity-meta">
+                              {act.sha && <span className="ws-activity-sha">{act.sha}</span>}
+                              <span>{act.meta}</span>
+                              {act.diff && (
+                                <span className="ws-diff-add">
+                                  {act.diff}
+                                </span>
+                              )}
+                              {act.actionPill && (
+                                <span
+                                  className="ws-filter-pill"
+                                  style={{ padding: '1px 7px', fontSize: '10px' }}
+                                >
+                                  {act.actionPill}
+                                </span>
+                              )}
+                            </div>
+                          </div>
                         </div>
-                      </div>
-                    ))}
+                      ))
+                    )}
                   </div>
                 </div>
               </div>
 
               {/* Connected Repositories Compilation Hub */}
-              <div style={{ marginBottom: '16px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <div
+                style={{
+                  marginBottom: '16px',
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                }}
+              >
                 <h3 className="ws-panel-title" style={{ fontSize: '16px' }}>
                   Connected GitHub Repositories ({repos.length})
                 </h3>
                 <button
                   className="lp-btn-demo"
-                  onClick={() => setShowConnectRepoModal(true)}
+                  onClick={() => {
+                    setConnectRepoError('');
+                    setShowConnectRepoModal(true);
+                  }}
                   style={{ fontSize: '12px', padding: '4px 10px' }}
                 >
                   <PlusIcon size={13} />
@@ -1072,64 +1170,114 @@ export const WorkspaceApp: React.FC<WorkspaceAppProps> = ({
                 </button>
               </div>
 
-              <div className="ws-repo-grid">
-                {repos.map((repo) => (
-                  <div key={repo.id} className="ws-repo-card">
-                    <div className="ws-repo-card-top">
-                      <div className="ws-repo-name">
-                        <GithubIcon size={15} />
-                        <span>{repo.name}</span>
-                      </div>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '4px', fontSize: '12px', color: 'var(--text-muted)' }}>
-                        <StarIcon size={13} color="#eab308" />
-                        <span>{repo.stars}</span>
-                      </div>
-                    </div>
-
-                    <div className="ws-repo-desc">{repo.description || 'No description provided.'}</div>
-
-                    <div style={{ marginBottom: '14px' }}>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '11px', color: 'var(--text-muted)', marginBottom: '4px' }}>
-                        <span>CI Pipeline Reliability</span>
-                        <span>{repo.ci_reliability || 95}%</span>
-                      </div>
-                      <div style={{ width: '100%', height: '5px', background: 'var(--bg-subtle)', borderRadius: '3px', overflow: 'hidden' }}>
-                        <div
-                          style={{
-                            width: `${repo.ci_reliability || 95}%`,
-                            height: '100%',
-                            background: (repo.ci_reliability || 95) > 90 ? '#10b981' : '#f59e0b',
-                            borderRadius: '3px',
-                          }}
-                        />
-                      </div>
-                    </div>
-
-                    <div className="ws-repo-footer">
-                      <div>
-                        <span className="ws-lang-dot" style={{ background: getLanguageColor(repo.language) }} />
-                        <span>{repo.language}</span>
-                      </div>
-                      <div style={{ display: 'flex', gap: '10px' }}>
-                        <span>{repo.open_prs_count || 1} PRs</span>
-                        <span>{repo.open_issues_count || 2} Issues</span>
-                      </div>
-                      <button
-                        className="lp-btn-demo"
-                        onClick={() => onSyncRepo(repo)}
-                        style={{ fontSize: '11px', padding: '3px 8px' }}
-                        title="Sync latest commits and branches"
+              {repos.length > 0 && (
+                <div className="ws-repo-grid">
+                  {repos.map((repo) => {
+                    const commitCount = repoCommitCounts[repo.id] ?? 0;
+                    const reliability = repo.ci_reliability ?? 100;
+                    const isSelected = selectedRepo?.id === repo.id;
+                    return (
+                      <div
+                        key={repo.id}
+                        className={`ws-repo-card ${isSelected ? 'selected' : ''}`}
+                        onClick={() => onSelectRepoId(repo.id)}
+                        style={{ cursor: 'pointer' }}
                       >
-                        Sync
-                      </button>
-                    </div>
-                  </div>
-                ))}
-              </div>
+                        <div className="ws-repo-card-top">
+                          <div className="ws-repo-name">
+                            <GithubIcon size={15} />
+                            <span>{repo.full_name}</span>
+                          </div>
+                          <div
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              gap: '4px',
+                              fontSize: '12px',
+                              color: 'var(--text-muted)',
+                            }}
+                          >
+                            <StarIcon size={13} className="ws-muted-icon" />
+                            <span>{repo.stars}</span>
+                          </div>
+                        </div>
+
+                        <div className="ws-repo-desc">
+                          {repo.description || 'No repository description on GitHub.'}
+                        </div>
+
+                        <div style={{ marginBottom: '14px' }}>
+                          <div
+                            style={{
+                              display: 'flex',
+                              justifyContent: 'space-between',
+                              fontSize: '11px',
+                              color: 'var(--text-muted)',
+                              marginBottom: '4px',
+                            }}
+                          >
+                            <span>CI Pipeline Reliability</span>
+                            <span>{reliability}%</span>
+                          </div>
+                          <div
+                            style={{
+                              width: '100%',
+                              height: '5px',
+                              background: 'var(--bg-subtle)',
+                              borderRadius: '3px',
+                              overflow: 'hidden',
+                            }}
+                          >
+                            <div
+                              className={`ws-ci-bar-fill ${reliability < 70 ? 'danger' : ''}`}
+                              style={{ width: `${reliability}%` }}
+                            />
+                          </div>
+                        </div>
+
+                        <div className="ws-repo-footer" onClick={(e) => e.stopPropagation()}>
+                          <div>
+                            <span
+                              className="ws-lang-dot"
+                              style={{ background: getLanguageColor() }}
+                            />
+                            <span>{repo.language || 'Unknown'}</span>
+                          </div>
+                          <div style={{ display: 'flex', gap: '8px', fontSize: '11.5px' }}>
+                            <span>{commitCount} commits</span>
+                            <span>{repo.open_prs_count} PRs</span>
+                            <span>{repo.open_issues_count} issues</span>
+                          </div>
+                          <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
+                            <button
+                              className="lp-btn-demo"
+                              onClick={() => onSyncRepo(repo)}
+                              style={{ fontSize: '11px', padding: '3px 8px' }}
+                              title="Sync latest commits and GitHub metadata"
+                            >
+                              Sync
+                            </button>
+                            {onDeleteRepo && (
+                              <button
+                                className="ws-icon-btn"
+                                onClick={() => onDeleteRepo(repo)}
+                                title={`Disconnect ${repo.full_name}`}
+                                style={{ width: '26px', height: '26px' }}
+                              >
+                                <TrashIcon size={13} />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           )}
 
-          {/* ================= VIEW 2: PULL REQUESTS & CODE REVIEWS ================= */}
+          {/* ================= VIEW 2: PULL REQUESTS ================= */}
           {(activeView === 'prs' || activeView === 'code') && (
             <div>
               <div className="ws-filter-bar">
@@ -1160,79 +1308,123 @@ export const WorkspaceApp: React.FC<WorkspaceAppProps> = ({
                   </button>
                 </div>
                 <div style={{ fontSize: '13px', color: 'var(--text-muted)' }}>
-                  Compiled {filteredPrs.length} Pull Requests across repositories
+                  {selectedRepo
+                    ? `${filteredPrs.length} Pull Requests in ${selectedRepo.full_name}`
+                    : 'No repository selected'}
                 </div>
               </div>
 
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-                {filteredPrs.map((pr) => (
-                  <div key={pr.id} className="ws-panel-card" style={{ marginBottom: '0px', padding: '18px 20px' }}>
-                    <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: '14px' }}>
-                      <div style={{ flex: 1 }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '6px' }}>
-                          <span style={{ fontSize: '12px', fontWeight: 700, color: 'var(--brand-primary)' }}>
-                            #{pr.number}
-                          </span>
-                          <span
-                            className="ws-filter-pill"
-                            style={{
-                              padding: '2px 8px',
-                              fontSize: '11px',
-                              background: pr.state === 'merged' ? 'rgba(124, 58, 237, 0.1)' : 'rgba(22, 163, 74, 0.1)',
-                              color: pr.state === 'merged' ? '#7c3aed' : '#16a34a',
-                              borderColor: 'transparent',
-                            }}
-                          >
-                            {pr.state.toUpperCase()}
-                          </span>
-                          <span
-                            className="ws-filter-pill"
-                            style={{
-                              padding: '2px 8px',
-                              fontSize: '11px',
-                              background: pr.ci_state === 'success' ? 'rgba(22, 163, 74, 0.1)' : 'rgba(220, 38, 38, 0.1)',
-                              color: pr.ci_state === 'success' ? '#16a34a' : '#dc2626',
-                              borderColor: 'transparent',
-                            }}
-                          >
-                            CI: {pr.ci_state.toUpperCase()}
-                          </span>
-                        </div>
-
-                        <div style={{ fontSize: '15px', fontWeight: 700, color: 'var(--text-primary)', marginBottom: '4px' }}>
-                          {pr.title}
-                        </div>
-                        <div style={{ fontSize: '13px', color: 'var(--text-secondary)', marginBottom: '8px' }}>
-                          {pr.body}
-                        </div>
-
-                        {pr.ai_summary && (
+              {filteredPrs.length === 0 ? (
+                <div className="ws-empty-state">
+                  <h3 className="ws-empty-state-title">No pull requests synced for this filter</h3>
+                  <p className="ws-empty-state-desc">
+                    {selectedRepo
+                      ? `${selectedRepo.full_name} currently has no recorded pull requests matching "${prFilter}". If this is a private GitHub repository, add a GitHub Personal Access Token in Project Settings to pull remote PRs.`
+                      : 'Connect a repository first to inspect pull requests.'}
+                  </p>
+                </div>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+                  {filteredPrs.map((pr) => (
+                    <div
+                      key={pr.id}
+                      className="ws-panel-card"
+                      style={{ marginBottom: '0px', padding: '18px 20px' }}
+                    >
+                      <div
+                        style={{
+                          display: 'flex',
+                          alignItems: 'flex-start',
+                          justifyContent: 'space-between',
+                          gap: '14px',
+                        }}
+                      >
+                        <div style={{ flex: 1 }}>
                           <div
                             style={{
-                              fontSize: '12px',
-                              color: 'var(--text-secondary)',
-                              background: 'var(--bg-subtle)',
-                              padding: '8px 12px',
-                              borderRadius: '6px',
-                              marginBottom: '8px',
+                              display: 'flex',
+                              alignItems: 'center',
+                              gap: '8px',
+                              marginBottom: '6px',
                             }}
                           >
-                            <strong>AI Summary:</strong> {pr.ai_summary}
+                            <span className="ws-ref-num">
+                              #{pr.number}
+                            </span>
+                            <span className="ws-status-pill">
+                              {pr.state.toUpperCase()}
+                            </span>
+                            <span
+                              className={`ws-status-pill ${
+                                pr.ci_state === 'failure' ? 'danger' : ''
+                              }`}
+                            >
+                              CI: {pr.ci_state.toUpperCase()}
+                            </span>
                           </div>
-                        )}
 
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '14px', fontSize: '12px', color: 'var(--text-muted)' }}>
-                          <span>Author: @{pr.author_login}</span>
-                          <span>Reviewer: @{pr.requested_reviewer}</span>
-                          <span style={{ color: '#16a34a', fontWeight: 600 }}>+{pr.additions}</span>
-                          <span style={{ color: '#dc2626', fontWeight: 600 }}>-{pr.deletions}</span>
-                          <span>{pr.files_changed} files changed</span>
+                          <div
+                            style={{
+                              fontSize: '15px',
+                              fontWeight: 700,
+                              color: 'var(--text-primary)',
+                              marginBottom: '4px',
+                            }}
+                          >
+                            {pr.title}
+                          </div>
+                          {pr.body && (
+                            <div
+                              style={{
+                                fontSize: '13px',
+                                color: 'var(--text-secondary)',
+                                marginBottom: '8px',
+                              }}
+                            >
+                              {pr.body}
+                            </div>
+                          )}
+
+                          {pr.ai_summary && (
+                            <div
+                              style={{
+                                fontSize: '12px',
+                                color: 'var(--text-secondary)',
+                                background: 'var(--bg-subtle)',
+                                padding: '8px 12px',
+                                borderRadius: '6px',
+                                marginBottom: '8px',
+                              }}
+                            >
+                              <strong>Summary:</strong> {pr.ai_summary}
+                            </div>
+                          )}
+
+                          <div
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              gap: '14px',
+                              fontSize: '12px',
+                              color: 'var(--text-muted)',
+                            }}
+                          >
+                            <span>Author: @{pr.author_login}</span>
+                            {pr.requested_reviewer && <span>Reviewer: @{pr.requested_reviewer}</span>}
+                            <span className="ws-diff-add">
+                              +{pr.additions}
+                            </span>
+                            <span className="ws-diff-del">
+                              -{pr.deletions}
+                            </span>
+                            <span>{pr.files_changed} files changed</span>
+                          </div>
                         </div>
                       </div>
                     </div>
-                  </div>
-                ))}
-              </div>
+                  ))}
+                </div>
+              )}
             </div>
           )}
 
@@ -1273,132 +1465,209 @@ export const WorkspaceApp: React.FC<WorkspaceAppProps> = ({
                   </button>
                 </div>
                 <div style={{ fontSize: '13px', color: 'var(--text-muted)' }}>
-                  Compiled {filteredIssues.length} issues across repositories
+                  {selectedRepo
+                    ? `${filteredIssues.length} issues in ${selectedRepo.full_name}`
+                    : 'No repository selected'}
                 </div>
               </div>
 
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-                {filteredIssues.map((issue) => (
-                  <div key={issue.id} className="ws-panel-card" style={{ marginBottom: '0px', padding: '18px 20px' }}>
-                    <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: '14px' }}>
-                      <div style={{ flex: 1 }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '6px' }}>
-                          <span style={{ fontSize: '12px', fontWeight: 700, color: 'var(--brand-primary)' }}>
-                            #{issue.number}
-                          </span>
-                          <span
-                            className="ws-filter-pill"
-                            style={{
-                              padding: '2px 8px',
-                              fontSize: '11px',
-                              background: issue.state === 'closed' ? 'rgba(22, 163, 74, 0.1)' : 'rgba(217, 119, 6, 0.1)',
-                              color: issue.state === 'closed' ? '#16a34a' : '#d97706',
-                              borderColor: 'transparent',
-                            }}
-                          >
-                            {issue.state.toUpperCase()}
-                          </span>
-                          <span
-                            className="ws-filter-pill"
-                            style={{
-                              padding: '2px 8px',
-                              fontSize: '11px',
-                              background: 'rgba(37, 99, 235, 0.1)',
-                              color: '#2563eb',
-                              borderColor: 'transparent',
-                            }}
-                          >
-                            {issue.ai_category.toUpperCase()}
-                          </span>
-                        </div>
-
-                        <div style={{ fontSize: '15px', fontWeight: 700, color: 'var(--text-primary)', marginBottom: '4px' }}>
-                          {issue.title}
-                        </div>
-                        <div style={{ fontSize: '13px', color: 'var(--text-secondary)', marginBottom: '8px' }}>
-                          {issue.body}
-                        </div>
-
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '12px', fontSize: '12px', color: 'var(--text-muted)' }}>
-                          <span>Opened by @{issue.author_login}</span>
-                          <span>Labels: {issue.labels}</span>
-                          <PriorityIcon priority={issue.ai_priority} />
-                        </div>
-                      </div>
-
-                      <button
-                        className="lp-btn-demo"
-                        onClick={() => onToggleIssueState(issue)}
-                        style={{ fontSize: '11.5px', padding: '4px 10px', whiteSpace: 'nowrap' }}
+              {filteredIssues.length === 0 ? (
+                <div className="ws-empty-state">
+                  <h3 className="ws-empty-state-title">No issues synced for this repository</h3>
+                  <p className="ws-empty-state-desc">
+                    {selectedRepo
+                      ? `${selectedRepo.full_name} has no recorded issues matching this filter.`
+                      : 'Connect a repository first to inspect or open issues.'}
+                  </p>
+                  {selectedRepo && (
+                    <button
+                      className="lp-btn-primary"
+                      onClick={() => setShowNewIssueModal(true)}
+                    >
+                      <PlusIcon size={14} />
+                      <span>Open New Issue</span>
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+                  {filteredIssues.map((issue) => (
+                    <div
+                      key={issue.id}
+                      className="ws-panel-card"
+                      style={{ marginBottom: '0px', padding: '18px 20px' }}
+                    >
+                      <div
+                        style={{
+                          display: 'flex',
+                          alignItems: 'flex-start',
+                          justifyContent: 'space-between',
+                          gap: '14px',
+                        }}
                       >
-                        {issue.state === 'open' ? 'Mark Resolved' : 'Reopen'}
-                      </button>
+                        <div style={{ flex: 1 }}>
+                          <div
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              gap: '8px',
+                              marginBottom: '6px',
+                            }}
+                          >
+                            <span className="ws-ref-num">
+                              #{issue.number}
+                            </span>
+                            <span className="ws-status-pill">
+                              {issue.state.toUpperCase()}
+                            </span>
+                            <span className="ws-status-pill">
+                              {issue.ai_category.toUpperCase()}
+                            </span>
+                          </div>
+
+                          <div
+                            style={{
+                              fontSize: '15px',
+                              fontWeight: 700,
+                              color: 'var(--text-primary)',
+                              marginBottom: '4px',
+                            }}
+                          >
+                            {issue.title}
+                          </div>
+                          {issue.body && (
+                            <div
+                              style={{
+                                fontSize: '13px',
+                                color: 'var(--text-secondary)',
+                                marginBottom: '8px',
+                              }}
+                            >
+                              {issue.body}
+                            </div>
+                          )}
+
+                          <div
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              gap: '12px',
+                              fontSize: '12px',
+                              color: 'var(--text-muted)',
+                            }}
+                          >
+                            <span>Opened by @{issue.author_login}</span>
+                            {issue.labels && <span>Labels: {issue.labels}</span>}
+                            <PriorityIcon priority={issue.ai_priority} />
+                          </div>
+                        </div>
+
+                        <button
+                          className="lp-btn-demo"
+                          onClick={() => onToggleIssueState(issue)}
+                          style={{ fontSize: '11.5px', padding: '4px 10px', whiteSpace: 'nowrap' }}
+                        >
+                          {issue.state === 'open' ? 'Mark Resolved' : 'Reopen'}
+                        </button>
+                      </div>
                     </div>
-                  </div>
-                ))}
-              </div>
+                  ))}
+                </div>
+              )}
             </div>
           )}
 
           {/* ================= VIEW 4: PROGRESS ANALYTICS & VELOCITY ================= */}
           {(activeView === 'analytics' || activeView === 'reports') && (
             <div>
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '16px', marginBottom: '24px' }}>
-                <div className="ws-progress-kpi-card">
-                  <div className="ws-progress-kpi-val">{analytics.health_metrics.pr_cycle_time_hours} hrs</div>
-                  <div className="ws-progress-kpi-label">PR Cycle Time</div>
-                  <div className="ws-progress-kpi-sub">Mean elapsed time to merge</div>
+              {!selectedRepo ? (
+                <div className="ws-empty-state">
+                  <h3 className="ws-empty-state-title">No repository selected for analytics</h3>
+                  <p className="ws-empty-state-desc">
+                    Connect or import a GitHub repository to view PR cycle time, commit velocity, and CI reliability series.
+                  </p>
                 </div>
+              ) : (
+                <>
+                  <div
+                    style={{
+                      display: 'grid',
+                      gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))',
+                      gap: '16px',
+                      marginBottom: '24px',
+                    }}
+                  >
+                    <div className="ws-progress-kpi-card">
+                      <div className="ws-progress-kpi-val">
+                        {analytics.health_metrics.pr_cycle_time_hours} hrs
+                      </div>
+                      <div className="ws-progress-kpi-label">PR Cycle Time</div>
+                      <div className="ws-progress-kpi-sub">Mean elapsed time to merge</div>
+                    </div>
 
-                <div className="ws-progress-kpi-card">
-                  <div className="ws-progress-kpi-val">{analytics.health_metrics.review_latency_hours} hrs</div>
-                  <div className="ws-progress-kpi-label">Review Turnaround</div>
-                  <div className="ws-progress-kpi-sub">Time to first code review</div>
-                </div>
+                    <div className="ws-progress-kpi-card">
+                      <div className="ws-progress-kpi-val">
+                        {analytics.health_metrics.review_latency_hours} hrs
+                      </div>
+                      <div className="ws-progress-kpi-label">Review Turnaround</div>
+                      <div className="ws-progress-kpi-sub">Time to first code review</div>
+                    </div>
 
-                <div className="ws-progress-kpi-card">
-                  <div className="ws-progress-kpi-val">{analytics.health_metrics.ci_reliability_pct}%</div>
-                  <div className="ws-progress-kpi-label">CI Reliability</div>
-                  <div className="ws-progress-kpi-sub">Passing pipeline executions</div>
-                </div>
+                    <div className="ws-progress-kpi-card">
+                      <div className="ws-progress-kpi-val">
+                        {analytics.health_metrics.ci_reliability_pct}%
+                      </div>
+                      <div className="ws-progress-kpi-label">CI Reliability</div>
+                      <div className="ws-progress-kpi-sub">Passing pipeline executions</div>
+                    </div>
 
-                <div className="ws-progress-kpi-card">
-                  <div className="ws-progress-kpi-val">{analytics.health_metrics.release_cadence_weekly} / wk</div>
-                  <div className="ws-progress-kpi-label">Release Cadence</div>
-                  <div className="ws-progress-kpi-sub">Production deployments/releases</div>
-                </div>
-              </div>
+                    <div className="ws-progress-kpi-card">
+                      <div className="ws-progress-kpi-val">
+                        {analytics.health_metrics.release_cadence_weekly} / wk
+                      </div>
+                      <div className="ws-progress-kpi-label">Merge Cadence</div>
+                      <div className="ws-progress-kpi-sub">PRs merged over trailing 4 weeks</div>
+                    </div>
+                  </div>
 
-              {/* Progress Charts */}
-              <div className="ws-panel-card" style={{ marginBottom: '20px' }}>
-                <h3 className="ws-panel-title" style={{ marginBottom: '14px' }}>
-                  Velocity & Turnaround History ({selectedRepo.name})
-                </h3>
-                <VelocityChart data={analytics.daily_series} />
-              </div>
+                  <div className="ws-panel-card" style={{ marginBottom: '20px' }}>
+                    <h3 className="ws-panel-title" style={{ marginBottom: '14px' }}>
+                      Velocity & Turnaround History ({selectedRepo.full_name})
+                    </h3>
+                    <VelocityChart data={analytics.daily_series} />
+                  </div>
 
-              <div className="ws-panel-card" style={{ marginBottom: '20px' }}>
-                <h3 className="ws-panel-title" style={{ marginBottom: '14px' }}>
-                  Daily Commit Frequency & Volume
-                </h3>
-                <CommitsBarChart data={analytics.daily_series} />
-              </div>
+                  <div className="ws-panel-card" style={{ marginBottom: '20px' }}>
+                    <h3 className="ws-panel-title" style={{ marginBottom: '14px' }}>
+                      Daily Commit Frequency (14-Day Window)
+                    </h3>
+                    <CommitsBarChart data={analytics.daily_series} />
+                  </div>
 
-              {inbox.length > 0 && (
-                <div className="ws-panel-card">
-                  <h3 className="ws-panel-title" style={{ marginBottom: '14px' }}>
-                    Priority Signal Factor Breakdown
-                  </h3>
-                  <PriorityBreakdownBar item={inbox[0]} />
-                </div>
+                  {inbox.length > 0 && (
+                    <div className="ws-panel-card">
+                      <h3 className="ws-panel-title" style={{ marginBottom: '14px' }}>
+                        Priority Signal Factor Breakdown
+                      </h3>
+                      <PriorityBreakdownBar item={inbox[0]} />
+                    </div>
+                  )}
+                </>
               )}
             </div>
           )}
 
-          {/* ================= VIEW 5: PRIORITY SIGNALS & ATTENTION STREAM ================= */}
+          {/* ================= VIEW 5: PRIORITY SIGNALS ================= */}
           {(activeView === 'signals' || activeView === 'inbox') && (
             <div>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '20px' }}>
+              <div
+                style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  marginBottom: '20px',
+                }}
+              >
                 <div>
                   <h3 className="ws-panel-title">Actionable Priority Signals</h3>
                   <p style={{ fontSize: '13px', color: 'var(--text-secondary)', marginTop: '2px' }}>
@@ -1406,151 +1675,274 @@ export const WorkspaceApp: React.FC<WorkspaceAppProps> = ({
                   </p>
                 </div>
                 <div style={{ display: 'flex', gap: '8px' }}>
-                  <button className="lp-btn-demo" onClick={onMarkAllNotificationsRead} style={{ fontSize: '12px', padding: '6px 12px' }}>
+                  <button
+                    className="lp-btn-demo"
+                    onClick={onMarkAllNotificationsRead}
+                    style={{ fontSize: '12px', padding: '6px 12px' }}
+                  >
                     Mark All Read
                   </button>
-                  <button className="lp-btn-primary" onClick={onRecomputeInbox} style={{ fontSize: '12px', padding: '6px 12px' }}>
+                  <button
+                    className="lp-btn-primary"
+                    onClick={onRecomputeInbox}
+                    style={{ fontSize: '12px', padding: '6px 12px' }}
+                  >
                     Recompute Priority
                   </button>
                 </div>
               </div>
 
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-                {inbox.map((item) => (
-                  <div key={item.id} className="ws-panel-card" style={{ marginBottom: '0px', padding: '18px 20px' }}>
-                    <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: '14px' }}>
-                      <div style={{ flex: 1 }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '6px' }}>
-                          <span
-                            className="ws-filter-pill"
+              {inbox.length === 0 ? (
+                <div className="ws-empty-state">
+                  <h3 className="ws-empty-state-title">Inbox clear</h3>
+                  <p className="ws-empty-state-desc">
+                    No active CI failures, overdue PR reviews, or high-priority open issues detected across connected repositories.
+                  </p>
+                </div>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+                  {inbox.map((item) => (
+                    <div
+                      key={item.id}
+                      className="ws-panel-card"
+                      style={{ marginBottom: '0px', padding: '18px 20px' }}
+                    >
+                      <div
+                        style={{
+                          display: 'flex',
+                          alignItems: 'flex-start',
+                          justifyContent: 'space-between',
+                          gap: '14px',
+                        }}
+                      >
+                        <div style={{ flex: 1 }}>
+                          <div
                             style={{
-                              padding: '2px 8px',
-                              fontSize: '11px',
-                              background: item.signal_type === 'ci_failure' ? 'rgba(220, 38, 38, 0.1)' : 'rgba(37, 99, 235, 0.1)',
-                              color: item.signal_type === 'ci_failure' ? '#dc2626' : '#2563eb',
-                              borderColor: 'transparent',
+                              display: 'flex',
+                              alignItems: 'center',
+                              gap: '8px',
+                              marginBottom: '6px',
                             }}
                           >
-                            {item.signal_type.replace('_', ' ').toUpperCase()}
-                          </span>
-                          <span style={{ fontSize: '12px', color: 'var(--text-muted)' }}>
-                            Score: <strong>{item.priority_score.toFixed(1)}</strong>
-                          </span>
+                            <span
+                              className={`ws-status-pill ${
+                                item.signal_type === 'ci_failure' ? 'danger' : ''
+                              }`}
+                            >
+                              {item.signal_type.replace('_', ' ').toUpperCase()}
+                            </span>
+                            <span style={{ fontSize: '12px', color: 'var(--text-muted)' }}>
+                              Score: <strong>{item.priority_score.toFixed(1)}</strong>
+                            </span>
+                            <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
+                              Status: {item.status.toUpperCase()}
+                            </span>
+                          </div>
+
+                          <div
+                            style={{
+                              fontSize: '15px',
+                              fontWeight: 700,
+                              color: 'var(--text-primary)',
+                              marginBottom: '4px',
+                            }}
+                          >
+                            {item.title}
+                          </div>
+                          <div
+                            style={{
+                              fontSize: '13px',
+                              color: 'var(--text-secondary)',
+                              marginBottom: '8px',
+                            }}
+                          >
+                            {item.subtitle}
+                          </div>
+
+                          <div style={{ fontSize: '12px', color: 'var(--text-muted)' }}>
+                            <strong>Reason:</strong> {item.explanation}
+                          </div>
                         </div>
 
-                        <div style={{ fontSize: '15px', fontWeight: 700, color: 'var(--text-primary)', marginBottom: '4px' }}>
-                          {item.title}
+                        <div style={{ display: 'flex', gap: '6px' }}>
+                          <button
+                            className="lp-btn-demo"
+                            onClick={() => {
+                              onInboxAction(item, 'resolve');
+                              onMarkNotificationRead(item.id);
+                            }}
+                            style={{ fontSize: '11.5px', padding: '4px 10px' }}
+                          >
+                            Resolve
+                          </button>
+                          <button
+                            className="lp-btn-demo"
+                            onClick={() => onInboxAction(item, 'snooze')}
+                            style={{ fontSize: '11.5px', padding: '4px 10px' }}
+                          >
+                            Snooze
+                          </button>
                         </div>
-                        <div style={{ fontSize: '13px', color: 'var(--text-secondary)', marginBottom: '8px' }}>
-                          {item.subtitle}
-                        </div>
-
-                        <div style={{ fontSize: '12px', color: 'var(--text-muted)' }}>
-                          <strong>Reason:</strong> {item.explanation}
-                        </div>
-                      </div>
-
-                      <div style={{ display: 'flex', gap: '6px' }}>
-                        <button
-                          className="lp-btn-demo"
-                          onClick={() => {
-                            onInboxAction(item, 'resolve');
-                            onMarkNotificationRead(item.id);
-                          }}
-                          style={{ fontSize: '11.5px', padding: '4px 10px' }}
-                        >
-                          Resolve
-                        </button>
-                        <button
-                          className="lp-btn-demo"
-                          onClick={() => onInboxAction(item, 'snooze')}
-                          style={{ fontSize: '11.5px', padding: '4px 10px' }}
-                        >
-                          Snooze
-                        </button>
                       </div>
                     </div>
-                  </div>
-                ))}
-              </div>
+                  ))}
+                </div>
+              )}
             </div>
           )}
 
           {/* ================= VIEW 6: CONNECTED REPOSITORIES ================= */}
           {activeView === 'repos' && (
             <div>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '20px' }}>
+              <div
+                style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  marginBottom: '20px',
+                  flexWrap: 'wrap',
+                  gap: '10px',
+                }}
+              >
                 <div>
                   <h3 className="ws-panel-title">Connected GitHub Repositories</h3>
                   <p style={{ fontSize: '13px', color: 'var(--text-secondary)', marginTop: '2px' }}>
-                    Manage connected repositories, default branches, and real-time webhook telemetry
+                    Sync real commit histories, branches, stars, PRs, and issues from GitHub and local checkouts
                   </p>
                 </div>
-                <button
-                  className="lp-btn-primary"
-                  onClick={() => setShowConnectRepoModal(true)}
-                  style={{ fontSize: '12px', padding: '6px 14px' }}
-                >
-                  <PlusIcon size={14} />
-                  <span>Connect Repository</span>
-                </button>
+                <div style={{ display: 'flex', gap: '8px' }}>
+                  {onImportGitHubRepos && (
+                    <button
+                      className="lp-btn-demo"
+                      onClick={() => onImportGitHubRepos(githubHandle)}
+                      disabled={loadingSync}
+                      style={{ fontSize: '12px', padding: '6px 12px' }}
+                    >
+                      <GithubIcon size={14} />
+                      <span>Import All from @{githubHandle}</span>
+                    </button>
+                  )}
+                  <button
+                    className="lp-btn-primary"
+                    onClick={() => {
+                      setConnectRepoError('');
+                      setShowConnectRepoModal(true);
+                    }}
+                    style={{ fontSize: '12px', padding: '6px 14px' }}
+                  >
+                    <PlusIcon size={14} />
+                    <span>Connect Repository</span>
+                  </button>
+                </div>
               </div>
 
-              <div className="ws-repo-grid">
-                {repos.map((repo) => (
-                  <div key={repo.id} className="ws-repo-card">
-                    <div className="ws-repo-card-top">
-                      <div className="ws-repo-name">
-                        <GithubIcon size={15} />
-                        <span>{repo.full_name}</span>
-                      </div>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '4px', fontSize: '12px', color: 'var(--text-muted)' }}>
-                        <StarIcon size={13} color="#eab308" />
-                        <span>{repo.stars}</span>
-                      </div>
-                    </div>
-
-                    <div className="ws-repo-desc">{repo.description || 'No description provided.'}</div>
-
-                    <div style={{ fontSize: '12px', color: 'var(--text-secondary)', marginBottom: '12px' }}>
-                      Branch: <strong>{repo.default_branch}</strong> • Synced: {repo.last_synced_at ? new Date(repo.last_synced_at).toLocaleTimeString() : 'Recently'}
-                    </div>
-
-                    <div className="ws-repo-footer">
-                      <div>
-                        <span className="ws-lang-dot" style={{ background: getLanguageColor(repo.language) }} />
-                        <span>{repo.language}</span>
-                      </div>
-                      <div style={{ display: 'flex', gap: '8px' }}>
-                        <button className="lp-btn-demo" onClick={() => onSyncRepo(repo)} style={{ fontSize: '11px', padding: '3px 8px' }}>
-                          Sync
-                        </button>
-                        <a
-                          href={repo.html_url}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="lp-btn-demo"
-                          style={{ fontSize: '11px', padding: '3px 8px', textDecoration: 'none' }}
+              {repos.length === 0 ? (
+                <div className="ws-empty-state">
+                  <h3 className="ws-empty-state-title">No repositories connected yet</h3>
+                  <p className="ws-empty-state-desc">
+                    Import public repositories for <strong>@{githubHandle}</strong> or enter a specific repository like <strong>owner/repo</strong>.
+                  </p>
+                </div>
+              ) : (
+                <div className="ws-repo-grid">
+                  {repos.map((repo) => (
+                    <div key={repo.id} className="ws-repo-card">
+                      <div className="ws-repo-card-top">
+                        <div className="ws-repo-name">
+                          <GithubIcon size={15} />
+                          <span>{repo.full_name}</span>
+                        </div>
+                        <div
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            gap: '4px',
+                            fontSize: '12px',
+                            color: 'var(--text-muted)',
+                          }}
                         >
-                          GitHub
-                        </a>
+                          <StarIcon size={13} className="ws-muted-icon" />
+                          <span>{repo.stars}</span>
+                        </div>
+                      </div>
+
+                      <div className="ws-repo-desc">
+                        {repo.description || 'No description provided on GitHub.'}
+                      </div>
+
+                      <div
+                        style={{
+                          fontSize: '12px',
+                          color: 'var(--text-secondary)',
+                          marginBottom: '12px',
+                        }}
+                      >
+                        Branch: <strong>{repo.default_branch}</strong> • Commits:{' '}
+                        <strong>{repoCommitCounts[repo.id] ?? 0}</strong> • Synced:{' '}
+                        {repo.last_synced_at
+                          ? formatRelativeTime(repo.last_synced_at)
+                          : 'Pending'}
+                      </div>
+
+                      <div className="ws-repo-footer">
+                        <div>
+                          <span
+                            className="ws-lang-dot"
+                            style={{ background: getLanguageColor() }}
+                          />
+                          <span>{repo.language || 'Unknown'}</span>
+                        </div>
+                        <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                          <button
+                            className="lp-btn-demo"
+                            onClick={() => onSyncRepo(repo)}
+                            style={{ fontSize: '11px', padding: '3px 8px' }}
+                          >
+                            Sync
+                          </button>
+                          <a
+                            href={repo.html_url}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="lp-btn-demo"
+                            style={{ fontSize: '11px', padding: '3px 8px', textDecoration: 'none' }}
+                          >
+                            GitHub
+                          </a>
+                          {onDeleteRepo && (
+                            <button
+                              className="ws-icon-btn"
+                              onClick={() => onDeleteRepo(repo)}
+                              title={`Disconnect ${repo.full_name}`}
+                              style={{ width: '26px', height: '26px' }}
+                            >
+                              <TrashIcon size={13} />
+                            </button>
+                          )}
+                        </div>
                       </div>
                     </div>
-                  </div>
-                ))}
-              </div>
+                  ))}
+                </div>
+              )}
             </div>
           )}
 
-          {/* ================= VIEW 7: WEBHOOK PIPELINE SIMULATOR ================= */}
+          {/* ================= VIEW 7: WEBHOOK PIPELINE ================= */}
           {activeView === 'webhooks' && (
             <div style={{ maxWidth: '800px' }}>
               <div className="ws-panel-card" style={{ marginBottom: '20px' }}>
                 <h3 className="ws-panel-title" style={{ marginBottom: '8px' }}>
                   GitHub Webhook Ingestion & Idempotency Pipeline
                 </h3>
-                <p style={{ fontSize: '13px', color: 'var(--text-secondary)', marginBottom: '16px' }}>
-                  Simulate incoming GitHub webhook events with HMAC-SHA256 signature and delivery UUID idempotency validation.
+                <p
+                  style={{
+                    fontSize: '13px',
+                    color: 'var(--text-secondary)',
+                    marginBottom: '16px',
+                  }}
+                >
+                  Test signed GitHub webhook events with HMAC-SHA256 verification and X-GitHub-Delivery idempotency against the active repository.
                 </p>
 
                 <form
@@ -1562,13 +1954,23 @@ export const WorkspaceApp: React.FC<WorkspaceAppProps> = ({
                 >
                   <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
                     <div>
-                      <label style={{ fontSize: '12px', fontWeight: 600, color: 'var(--text-secondary)', display: 'block', marginBottom: '4px' }}>
+                      <label
+                        style={{
+                          fontSize: '12px',
+                          fontWeight: 600,
+                          color: 'var(--text-secondary)',
+                          display: 'block',
+                          marginBottom: '4px',
+                        }}
+                      >
                         Event Type
                       </label>
                       <select
                         className="auth-input"
                         value={webhookSimForm.event_type}
-                        onChange={(e) => setWebhookSimForm({ ...webhookSimForm, event_type: e.target.value })}
+                        onChange={(e) =>
+                          setWebhookSimForm({ ...webhookSimForm, event_type: e.target.value })
+                        }
                       >
                         <option value="workflow_run">workflow_run (CI Job)</option>
                         <option value="pull_request">pull_request</option>
@@ -1578,13 +1980,23 @@ export const WorkspaceApp: React.FC<WorkspaceAppProps> = ({
                     </div>
 
                     <div>
-                      <label style={{ fontSize: '12px', fontWeight: 600, color: 'var(--text-secondary)', display: 'block', marginBottom: '4px' }}>
+                      <label
+                        style={{
+                          fontSize: '12px',
+                          fontWeight: 600,
+                          color: 'var(--text-secondary)',
+                          display: 'block',
+                          marginBottom: '4px',
+                        }}
+                      >
                         Action State
                       </label>
                       <select
                         className="auth-input"
                         value={webhookSimForm.action}
-                        onChange={(e) => setWebhookSimForm({ ...webhookSimForm, action: e.target.value })}
+                        onChange={(e) =>
+                          setWebhookSimForm({ ...webhookSimForm, action: e.target.value })
+                        }
                       >
                         <option value="failed">failed / CI failure</option>
                         <option value="completed">completed / CI success</option>
@@ -1595,14 +2007,24 @@ export const WorkspaceApp: React.FC<WorkspaceAppProps> = ({
                   </div>
 
                   <div>
-                    <label style={{ fontSize: '12px', fontWeight: 600, color: 'var(--text-secondary)', display: 'block', marginBottom: '4px' }}>
+                    <label
+                      style={{
+                        fontSize: '12px',
+                        fontWeight: 600,
+                        color: 'var(--text-secondary)',
+                        display: 'block',
+                        marginBottom: '4px',
+                      }}
+                    >
                       Payload Title
                     </label>
                     <input
                       type="text"
                       className="auth-input"
                       value={webhookSimForm.title}
-                      onChange={(e) => setWebhookSimForm({ ...webhookSimForm, title: e.target.value })}
+                      onChange={(e) =>
+                        setWebhookSimForm({ ...webhookSimForm, title: e.target.value })
+                      }
                     />
                   </div>
 
@@ -1611,14 +2033,23 @@ export const WorkspaceApp: React.FC<WorkspaceAppProps> = ({
                       type="checkbox"
                       id="dupCheckbox"
                       checked={webhookSimForm.duplicate}
-                      onChange={(e) => setWebhookSimForm({ ...webhookSimForm, duplicate: e.target.checked })}
+                      onChange={(e) =>
+                        setWebhookSimForm({ ...webhookSimForm, duplicate: e.target.checked })
+                      }
                     />
-                    <label htmlFor="dupCheckbox" style={{ fontSize: '12.5px', color: 'var(--text-secondary)' }}>
-                      Simulate Duplicate Delivery (Test Redis idempotency drop)
+                    <label
+                      htmlFor="dupCheckbox"
+                      style={{ fontSize: '12.5px', color: 'var(--text-secondary)' }}
+                    >
+                      Simulate Duplicate Delivery (Test idempotency drop)
                     </label>
                   </div>
 
-                  <button type="submit" className="lp-btn-primary" style={{ alignSelf: 'flex-start' }}>
+                  <button
+                    type="submit"
+                    className="lp-btn-primary"
+                    style={{ alignSelf: 'flex-start' }}
+                  >
                     Trigger Webhook Event
                   </button>
                 </form>
@@ -1634,84 +2065,301 @@ export const WorkspaceApp: React.FC<WorkspaceAppProps> = ({
                       fontSize: '12.5px',
                     }}
                   >
-                    <div style={{ fontWeight: 700, color: 'var(--text-primary)', marginBottom: '4px' }}>
-                      Delivery Status: {webhookResult.status} {webhookResult.idempotent ? '(Idempotent Repeat)' : '(Processed)'}
+                    <div
+                      style={{
+                        fontWeight: 700,
+                        color: 'var(--text-primary)',
+                        marginBottom: '4px',
+                      }}
+                    >
+                      Delivery Status: {webhookResult.status}{' '}
+                      {webhookResult.idempotent ? '(Idempotent Repeat)' : '(Processed)'}
                     </div>
-                    <div style={{ color: 'var(--text-secondary)', fontFamily: 'monospace', fontSize: '11px' }}>
-                      ID: {webhookResult.delivery_id} • Signature: {webhookResult.signature.slice(0, 24)}...
+                    <div
+                      style={{
+                        color: 'var(--text-secondary)',
+                        fontFamily: 'monospace',
+                        fontSize: '11px',
+                      }}
+                    >
+                      ID: {webhookResult.delivery_id} • Signature:{' '}
+                      {webhookResult.signature.slice(0, 24)}...
                     </div>
                   </div>
                 )}
 
-                {/* Background Queue & Worker Telemetry */}
-                <div style={{ marginTop: '20px', paddingTop: '16px', borderTop: '1px solid var(--border-subtle)' }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px' }}>
-                    <div style={{ fontWeight: 700, fontSize: '13.5px', color: 'var(--text-primary)' }}>
+                <div
+                  style={{
+                    marginTop: '20px',
+                    paddingTop: '16px',
+                    borderTop: '1px solid var(--border-subtle)',
+                  }}
+                >
+                  <div
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      marginBottom: '12px',
+                    }}
+                  >
+                    <div
+                      style={{
+                        fontWeight: 700,
+                        fontSize: '13.5px',
+                        color: 'var(--text-primary)',
+                      }}
+                    >
                       Background Telemetry Dispatcher ({jobs.length} jobs)
                     </div>
                     <button
                       className="lp-btn-demo"
-                      onClick={() => onTriggerJob('repo_sync', false)}
+                      onClick={() => onTriggerJob('github.initial_sync', false)}
                       style={{ fontSize: '11px', padding: '3px 8px' }}
+                      disabled={!selectedRepo}
                     >
-                      Trigger Sync Worker
+                      Queue Repo Sync Job
                     </button>
                   </div>
                   <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                    {jobs.slice(0, 4).map((job) => (
-                      <div
-                        key={job.id}
-                        style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'space-between',
-                          padding: '8px 12px',
-                          borderRadius: '6px',
-                          background: 'var(--bg-subtle)',
-                          fontSize: '12px',
-                        }}
-                      >
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                          <WorkerIcon size={14} color="#64748b" />
-                          <span>{job.job_type}</span>
-                          <span className="ws-filter-pill" style={{ padding: '1px 6px', fontSize: '10px' }}>
-                            {job.status}
-                          </span>
-                        </div>
-                        {job.status === 'dead_letter' && (
-                          <button
-                            className="lp-btn-primary"
-                            onClick={() => onRetryJob(job)}
-                            style={{ fontSize: '10px', padding: '2px 8px' }}
-                          >
-                            Retry
-                          </button>
-                        )}
+                    {jobs.length === 0 ? (
+                      <div style={{ fontSize: '12.5px', color: 'var(--text-muted)' }}>
+                        No background jobs queued yet.
                       </div>
-                    ))}
+                    ) : (
+                      jobs.slice(0, 6).map((job) => (
+                        <div
+                          key={job.id}
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            padding: '8px 12px',
+                            borderRadius: '6px',
+                            background: 'var(--bg-subtle)',
+                            fontSize: '12px',
+                          }}
+                        >
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                            <WorkerIcon size={14} color="#64748b" />
+                            <span>{job.job_type}</span>
+                            <span
+                              className="ws-filter-pill"
+                              style={{ padding: '1px 6px', fontSize: '10px' }}
+                            >
+                              {job.status}
+                            </span>
+                          </div>
+                          {job.status === 'dead_letter' && (
+                            <button
+                              className="lp-btn-primary"
+                              onClick={() => onRetryJob(job)}
+                              style={{ fontSize: '10px', padding: '2px 8px' }}
+                            >
+                              Retry
+                            </button>
+                          )}
+                        </div>
+                      ))
+                    )}
                   </div>
                 </div>
               </div>
             </div>
           )}
 
-          {/* ================= VIEW 8: PROJECT & CACHE SETTINGS ================= */}
+          {/* ================= VIEW 8: PROJECT & GITHUB SETTINGS ================= */}
           {activeView === 'settings' && (
             <div style={{ maxWidth: '800px' }}>
               <div className="ws-panel-card" style={{ marginBottom: '20px' }}>
-                <h3 className="ws-panel-title" style={{ marginBottom: '14px' }}>
-                  GitHub Account & Workspace Details
+                <h3 className="ws-panel-title" style={{ marginBottom: '12px' }}>
+                  GitHub Account & Profile Settings
                 </h3>
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', fontSize: '13px', color: 'var(--text-secondary)' }}>
-                  <div>Developer: <strong>{user?.name}</strong> (@{user?.github_username || user?.username})</div>
-                  <div>Email: <strong>{user?.email}</strong></div>
-                  <div>Primary Workspace: <strong>{activeOrg?.name}</strong></div>
-                  <div>Role: <strong>{(activeOrg?.role || 'owner').toUpperCase()}</strong></div>
+                <p style={{ fontSize: '13px', color: 'var(--text-secondary)', marginBottom: '14px' }}>
+                  Configure your GitHub handle and optional Personal Access Token (PAT) to sync private repositories, pull requests, issues, and higher GitHub REST API quotas (5,000 req/hr).
+                </p>
+
+                <div
+                  style={{
+                    display: 'flex',
+                    flexWrap: 'wrap',
+                    gap: '12px',
+                    padding: '10px 14px',
+                    borderRadius: '8px',
+                    background: 'var(--bg-subtle)',
+                    fontSize: '12.5px',
+                    color: 'var(--text-secondary)',
+                    marginBottom: '16px',
+                  }}
+                >
+                  <span>
+                    Email: <strong>{user.email}</strong>
+                  </span>
+                  <span>•</span>
+                  <span>
+                    GitHub Auth:{' '}
+                    <strong>
+                      {user.has_github_token || githubStatus?.has_token
+                        ? 'PAT Configured (Private Repos Enabled)'
+                        : 'Public API Mode (60 req/hr + local git fallback)'}
+                    </strong>
+                  </span>
+                  {githubStatus?.local_git_remote && (
+                    <>
+                      <span>•</span>
+                      <span>
+                        Local Checkout: <strong>{githubStatus.local_git_remote}</strong>
+                      </span>
+                    </>
+                  )}
                 </div>
 
-                <div style={{ marginTop: '12px', paddingTop: '12px', borderTop: '1px solid var(--border-subtle)' }}>
-                  <label style={{ fontSize: '12px', fontWeight: 600, color: 'var(--text-secondary)', display: 'block', marginBottom: '6px' }}>
-                    Active Organization / Team
+                {profileFeedback && (
+                  <div className="ws-feedback-banner">
+                    {profileFeedback}
+                  </div>
+                )}
+
+                <form
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    if (!onUpdateProfile) return;
+                    setSavingProfile(true);
+                    setProfileFeedback('');
+                    try {
+                      const payload: {
+                        name?: string;
+                        github_username?: string;
+                        github_token?: string;
+                      } = {
+                        name: profileName.trim(),
+                        github_username: profileGithub.trim(),
+                      };
+                      if (patDraft.trim()) {
+                        payload.github_token = patDraft.trim();
+                      }
+                      await onUpdateProfile(payload);
+                      setNameDraft(null);
+                      setGithubUsernameDraft(null);
+                      setPatDraft('');
+                      setProfileFeedback('Saved profile settings and refreshed GitHub status.');
+                    } catch (err: unknown) {
+                      setProfileFeedback(
+                        err instanceof Error ? err.message : 'Failed to update settings'
+                      );
+                    } finally {
+                      setSavingProfile(false);
+                    }
+                  }}
+                  style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}
+                >
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
+                    <div>
+                      <label
+                        style={{
+                          fontSize: '12px',
+                          fontWeight: 600,
+                          color: 'var(--text-secondary)',
+                          display: 'block',
+                          marginBottom: '4px',
+                        }}
+                      >
+                        Display Name
+                      </label>
+                      <input
+                        type="text"
+                        className="auth-input"
+                        value={profileName}
+                        onChange={(e) => setNameDraft(e.target.value)}
+                      />
+                    </div>
+
+                    <div>
+                      <label
+                        style={{
+                          fontSize: '12px',
+                          fontWeight: 600,
+                          color: 'var(--text-secondary)',
+                          display: 'block',
+                          marginBottom: '4px',
+                        }}
+                      >
+                        GitHub Handle
+                      </label>
+                      <input
+                        type="text"
+                        className="auth-input"
+                        placeholder="e.g. divyanshu-tiwari22"
+                        value={profileGithub}
+                        onChange={(e) => setGithubUsernameDraft(e.target.value)}
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label
+                      style={{
+                        fontSize: '12px',
+                        fontWeight: 600,
+                        color: 'var(--text-secondary)',
+                        display: 'block',
+                        marginBottom: '4px',
+                      }}
+                    >
+                      GitHub Personal Access Token (optional, write-only)
+                    </label>
+                    <input
+                      type="password"
+                      className="auth-input"
+                      placeholder={
+                        user.has_github_token
+                          ? 'Token stored on backend (enter a new PAT only to replace it)'
+                          : 'ghp_... (needed for remote private repo PRs/Issues/Actions)'
+                      }
+                      value={patDraft}
+                      onChange={(e) => setPatDraft(e.target.value)}
+                    />
+                  </div>
+
+                  <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
+                    <button type="submit" className="lp-btn-primary" disabled={savingProfile}>
+                      {savingProfile ? 'Saving...' : 'Save GitHub Settings'}
+                    </button>
+                    {onImportGitHubRepos && (
+                      <button
+                        type="button"
+                        className="lp-btn-demo"
+                        onClick={() =>
+                          onImportGitHubRepos(profileGithub.trim() || githubHandle)
+                        }
+                        disabled={loadingSync}
+                      >
+                        <GithubIcon size={14} />
+                        <span>
+                          Import Repositories for @{profileGithub.trim() || githubHandle}
+                        </span>
+                      </button>
+                    )}
+                  </div>
+                </form>
+
+                <div
+                  style={{
+                    marginTop: '16px',
+                    paddingTop: '16px',
+                    borderTop: '1px solid var(--border-subtle)',
+                  }}
+                >
+                  <label
+                    style={{
+                      fontSize: '12px',
+                      fontWeight: 600,
+                      color: 'var(--text-secondary)',
+                      display: 'block',
+                      marginBottom: '6px',
+                    }}
+                  >
+                    Active Workspace / Organization ({(activeOrg?.role || 'owner').toUpperCase()})
                   </label>
                   <select
                     className="auth-input"
@@ -1730,7 +2378,7 @@ export const WorkspaceApp: React.FC<WorkspaceAppProps> = ({
                 </div>
               </div>
 
-              {/* Members & Collaboration */}
+              {/* Collaborators & Permissions */}
               <div className="ws-panel-card" style={{ marginBottom: '20px' }}>
                 <h3 className="ws-panel-title" style={{ marginBottom: '14px' }}>
                   Collaborators & Permissions
@@ -1751,13 +2399,24 @@ export const WorkspaceApp: React.FC<WorkspaceAppProps> = ({
                       <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
                         <UserIcon size={16} color="#64748b" />
                         <div>
-                          <div style={{ fontWeight: 600, fontSize: '13px', color: 'var(--text-primary)' }}>
+                          <div
+                            style={{
+                              fontWeight: 600,
+                              fontSize: '13px',
+                              color: 'var(--text-primary)',
+                            }}
+                          >
                             @{m.username}
                           </div>
-                          <div style={{ fontSize: '11px', color: 'var(--text-muted)' }}>{m.email}</div>
+                          <div style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
+                            {m.email}
+                          </div>
                         </div>
                       </div>
-                      <span className="ws-filter-pill" style={{ padding: '2px 8px', fontSize: '11px' }}>
+                      <span
+                        className="ws-filter-pill"
+                        style={{ padding: '2px 8px', fontSize: '11px' }}
+                      >
                         {m.role.toUpperCase()}
                       </span>
                     </div>
@@ -1778,13 +2437,18 @@ export const WorkspaceApp: React.FC<WorkspaceAppProps> = ({
                     className="auth-input"
                     placeholder="Collaborator username"
                     value={newMemberForm.username}
-                    onChange={(e) => setNewMemberForm({ ...newMemberForm, username: e.target.value })}
+                    onChange={(e) =>
+                      setNewMemberForm({ ...newMemberForm, username: e.target.value })
+                    }
                   />
                   <select
                     className="auth-input"
                     value={newMemberForm.role}
                     onChange={(e) =>
-                      setNewMemberForm({ ...newMemberForm, role: e.target.value as 'owner' | 'admin' | 'member' })
+                      setNewMemberForm({
+                        ...newMemberForm,
+                        role: e.target.value as 'owner' | 'admin' | 'member',
+                      })
                     }
                   >
                     <option value="member">Member</option>
@@ -1797,19 +2461,35 @@ export const WorkspaceApp: React.FC<WorkspaceAppProps> = ({
                 </form>
               </div>
 
-              {/* Cache & Telemetry Management */}
+              {/* Redis Cache & Telemetry Controls */}
               <div className="ws-panel-card">
                 <h3 className="ws-panel-title" style={{ marginBottom: '10px' }}>
                   Redis Cache & Telemetry Controls
                 </h3>
-                <p style={{ fontSize: '13px', color: 'var(--text-secondary)', marginBottom: '16px' }}>
-                  Backend mode: <strong>{online ? 'Connected' : 'Simulation'}</strong> • Cache mode: <strong>{cacheMode}</strong> • Last read status: <strong>{dashboard.cache_hit ? 'HIT' : 'MISS'}</strong>
+                <p
+                  style={{
+                    fontSize: '13px',
+                    color: 'var(--text-secondary)',
+                    marginBottom: '16px',
+                  }}
+                >
+                  Backend mode: <strong>{online ? 'Connected' : 'Offline'}</strong> • Cache mode:{' '}
+                  <strong>{cacheMode}</strong> • Last read status:{' '}
+                  <strong>{dashboard.cache_hit ? 'HIT' : 'MISS'}</strong>
                 </p>
                 <div style={{ display: 'flex', gap: '10px' }}>
-                  <button className="lp-btn-primary" onClick={onTestCacheHit} style={{ fontSize: '12.5px', padding: '6px 14px' }}>
+                  <button
+                    className="lp-btn-primary"
+                    onClick={onTestCacheHit}
+                    style={{ fontSize: '12.5px', padding: '6px 14px' }}
+                  >
                     Test Cache Read
                   </button>
-                  <button className="lp-btn-demo" onClick={onInvalidateCache} style={{ fontSize: '12.5px', padding: '6px 14px' }}>
+                  <button
+                    className="lp-btn-demo"
+                    onClick={onInvalidateCache}
+                    style={{ fontSize: '12.5px', padding: '6px 14px' }}
+                  >
                     Invalidate Cache
                   </button>
                 </div>
@@ -1835,23 +2515,52 @@ export const WorkspaceApp: React.FC<WorkspaceAppProps> = ({
             </div>
 
             <form
-              onSubmit={(e) => {
+              onSubmit={async (e) => {
                 e.preventDefault();
                 if (!newRepoForm.full_name.trim()) return;
-                onConnectRepo(newRepoForm);
-                setShowConnectRepoModal(false);
-                setNewRepoForm({ full_name: '', description: '', language: 'TypeScript', importance: 18 });
+                setConnectingRepo(true);
+                setConnectRepoError('');
+                try {
+                  await onConnectRepo(newRepoForm);
+                  setShowConnectRepoModal(false);
+                  setNewRepoForm({
+                    full_name: '',
+                    description: '',
+                    language: '',
+                    importance: 20,
+                  });
+                } catch (err: unknown) {
+                  setConnectRepoError(
+                    err instanceof Error ? err.message : 'Failed to connect repository'
+                  );
+                } finally {
+                  setConnectingRepo(false);
+                }
               }}
               style={{ padding: '24px', display: 'flex', flexDirection: 'column', gap: '14px' }}
             >
+              {connectRepoError && (
+                <div className="auth-error-banner" style={{ marginBottom: 0 }}>
+                  {connectRepoError}
+                </div>
+              )}
+
               <div>
-                <label style={{ fontSize: '12.5px', fontWeight: 600, color: 'var(--text-secondary)', display: 'block', marginBottom: '6px' }}>
-                  Repository Full Name (owner/repo) *
+                <label
+                  style={{
+                    fontSize: '12.5px',
+                    fontWeight: 600,
+                    color: 'var(--text-secondary)',
+                    display: 'block',
+                    marginBottom: '6px',
+                  }}
+                >
+                  Repository Full Name or GitHub URL *
                 </label>
                 <input
                   type="text"
                   className="auth-input"
-                  placeholder="e.g. alex-dev/distributed-scheduler"
+                  placeholder="e.g. divyanshu-tiwari22/DevNest or https://github.com/owner/repo"
                   value={newRepoForm.full_name}
                   onChange={(e) => setNewRepoForm({ ...newRepoForm, full_name: e.target.value })}
                   required
@@ -1859,30 +2568,48 @@ export const WorkspaceApp: React.FC<WorkspaceAppProps> = ({
               </div>
 
               <div>
-                <label style={{ fontSize: '12.5px', fontWeight: 600, color: 'var(--text-secondary)', display: 'block', marginBottom: '6px' }}>
-                  Description
+                <label
+                  style={{
+                    fontSize: '12.5px',
+                    fontWeight: 600,
+                    color: 'var(--text-secondary)',
+                    display: 'block',
+                    marginBottom: '6px',
+                  }}
+                >
+                  Description Override (optional)
                 </label>
                 <input
                   type="text"
                   className="auth-input"
-                  placeholder="Short repository description"
+                  placeholder="Leave blank to auto-sync from GitHub"
                   value={newRepoForm.description}
                   onChange={(e) => setNewRepoForm({ ...newRepoForm, description: e.target.value })}
                 />
               </div>
 
               <div>
-                <label style={{ fontSize: '12.5px', fontWeight: 600, color: 'var(--text-secondary)', display: 'block', marginBottom: '6px' }}>
-                  Primary Language
+                <label
+                  style={{
+                    fontSize: '12.5px',
+                    fontWeight: 600,
+                    color: 'var(--text-secondary)',
+                    display: 'block',
+                    marginBottom: '6px',
+                  }}
+                >
+                  Primary Language (optional)
                 </label>
                 <select
                   className="auth-input"
                   value={newRepoForm.language}
                   onChange={(e) => setNewRepoForm({ ...newRepoForm, language: e.target.value })}
                 >
-                  <option value="Go">Go</option>
+                  <option value="">Auto-detect from GitHub</option>
                   <option value="TypeScript">TypeScript</option>
+                  <option value="JavaScript">JavaScript</option>
                   <option value="Python">Python</option>
+                  <option value="Go">Go</option>
                   <option value="Rust">Rust</option>
                   <option value="Java">Java</option>
                 </select>
@@ -1896,8 +2623,8 @@ export const WorkspaceApp: React.FC<WorkspaceAppProps> = ({
                 >
                   Cancel
                 </button>
-                <button type="submit" className="lp-btn-primary">
-                  Connect & Sync
+                <button type="submit" className="lp-btn-primary" disabled={connectingRepo}>
+                  {connectingRepo ? 'Connecting & Syncing...' : 'Connect & Sync'}
                 </button>
               </div>
             </form>
@@ -1926,12 +2653,20 @@ export const WorkspaceApp: React.FC<WorkspaceAppProps> = ({
                 if (!newIssueForm.title.trim()) return;
                 onCreateIssue(newIssueForm);
                 setShowNewIssueModal(false);
-                setNewIssueForm({ title: '', body: '', labels: 'bug,frontend' });
+                setNewIssueForm({ title: '', body: '', labels: 'bug,backend' });
               }}
               style={{ padding: '24px', display: 'flex', flexDirection: 'column', gap: '14px' }}
             >
               <div>
-                <label style={{ fontSize: '12.5px', fontWeight: 600, color: 'var(--text-secondary)', display: 'block', marginBottom: '6px' }}>
+                <label
+                  style={{
+                    fontSize: '12.5px',
+                    fontWeight: 600,
+                    color: 'var(--text-secondary)',
+                    display: 'block',
+                    marginBottom: '6px',
+                  }}
+                >
                   Issue Title *
                 </label>
                 <input
@@ -1945,7 +2680,15 @@ export const WorkspaceApp: React.FC<WorkspaceAppProps> = ({
               </div>
 
               <div>
-                <label style={{ fontSize: '12.5px', fontWeight: 600, color: 'var(--text-secondary)', display: 'block', marginBottom: '6px' }}>
+                <label
+                  style={{
+                    fontSize: '12.5px',
+                    fontWeight: 600,
+                    color: 'var(--text-secondary)',
+                    display: 'block',
+                    marginBottom: '6px',
+                  }}
+                >
                   Description / Body
                 </label>
                 <textarea
@@ -1958,7 +2701,15 @@ export const WorkspaceApp: React.FC<WorkspaceAppProps> = ({
               </div>
 
               <div>
-                <label style={{ fontSize: '12.5px', fontWeight: 600, color: 'var(--text-secondary)', display: 'block', marginBottom: '6px' }}>
+                <label
+                  style={{
+                    fontSize: '12.5px',
+                    fontWeight: 600,
+                    color: 'var(--text-secondary)',
+                    display: 'block',
+                    marginBottom: '6px',
+                  }}
+                >
                   Labels (comma-separated)
                 </label>
                 <input

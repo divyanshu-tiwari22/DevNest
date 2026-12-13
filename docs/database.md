@@ -1,40 +1,30 @@
-# Database Documentation (14 Core Tables)
+# Database & Schema Reconciliation
 
-DevPulse (DevNest) uses **PostgreSQL 17** managed via **Sequelize 6** (`pg` / `pg-hstore`) in Node.js (`backend/src/models/models.js` and `backend/src/db/database.js`). All 14 relational tables are automatically synchronized at startup via `sequelize.sync()`, with an optional `sqlite:` dialect supported for isolated automated testing.
+DevNest uses **SQLAlchemy 2.0** (`backend/app/models/models.py`, `backend/app/core/database.py`) supporting PostgreSQL 17 as its primary database and automatic local SQLite persistence (`backend/data/devpulse.sqlite`) when PostgreSQL is unavailable and `ALLOW_SQLITE_FALLBACK=true`.
 
----
+## All 16 Relational Tables
 
-## 1. Core Relational Schema Overview
+1. `users`: Account credentials (`BCrypt` hashes), GitHub handle/PAT, avatar URL.
+2. `password_reset_tokens`: SHA-256 hashed single-use reset tokens, expiry timestamps, requester IP.
+3. `organizations`: Multi-tenant workspaces (`slug` unique index).
+4. `organization_members`: RBAC membership roles (`owner`, `admin`, `member`, `viewer`).
+5. `projects`: Logical projects grouped under organizations.
+6. `repositories`: Connected GitHub repositories (`(org_id, github_id)` composite unique index).
+7. `commits`: Synced commit SHAs, messages, authors, diff stats (`(repo_id, sha)` unique index).
+8. `issues`: GitHub/workspace issues with deterministic AI triage columns (`ai_category`, `ai_priority`, `ai_summary`).
+9. `pull_requests`: Open/merged PRs, diff counts, CI state, first-review and merge timestamps.
+10. `reviews`: PR review submissions.
+11. `github_events`: Inbound webhook logs enforced for delivery idempotency (`delivery_id` unique index).
+12. `tasks`: Workspace tasks with due-date tracking synced to Priority Inbox.
+13. `inbox_items`: Ranked Priority Inbox attention signals with transparent score breakdown.
+14. `notifications`: In-app notification stream populated by webhook & job workers.
+15. `daily_metrics`: 14-day rolling time-series rows per repository for analytics charts.
+16. `job_runs`: Durable background worker queue ledger (`queued`, `running`, `retrying`, `completed`, `dead_letter`).
 
-| Table | Important Fields | Purpose |
-|---|---|---|
-| `users` | `id`, `email`, `username`, `name`, `github_username`, `avatar_url`, `created_at` | Developer identity (`password_hash` excluded from JSON output) |
-| `organizations` | `id`, `name`, `slug`, `description`, `created_at` | Workspace / team boundary |
-| `organization_members` | `id`, `org_id`, `user_id`, `role` (`owner`, `admin`, `member`), `created_at` | Server-side RBAC |
-| `projects` | `id`, `org_id`, `name`, `description`, `status`, `created_at` | Groups repositories and engineering tasks |
-| `repositories` | `id`, `github_id` (BIGINT), `org_id`, `full_name`, `language`, `ci_reliability`, `importance`, `last_synced_at` | Connected GitHub repositories |
-| `issues` | `id`, `repo_id`, `github_id` (BIGINT), `number`, `title`, `state`, `labels`, `ai_category`, `ai_priority`, `ai_summary`, `opened_at` | Repository issues & AI triage |
-| `pull_requests` | `id`, `repo_id`, `github_id` (BIGINT), `number`, `title`, `author_login`, `requested_reviewer`, `state`, `ci_state`, `opened_at`, `first_review_at`, `merged_at` | PR lifecycle & review latency |
-| `reviews` | `id`, `pr_id`, `github_id` (BIGINT), `reviewer_login`, `state`, `submitted_at` | PR review events |
-| `github_events` | `id`, `repo_id`, `event_type`, `delivery_id` (unique), `action`, `payload_ref`, `processed`, `processed_at` | Webhook audit log & idempotency |
-| `tasks` | `id`, `org_id`, `project_id`, `assignee_id`, `title`, `status`, `priority`, `due_at` | Workspace engineering tasks |
-| `inbox_items` | `id`, `user_id`, `org_id`, `repo_id`, `signal_type`, `status`, `priority_score`, `urgency_score`, `age_weight`, `direct_assignment_score`, `blocking_factor`, `repo_weight`, `explanation` | Ranked Developer Inbox items |
-| `notifications` | `id`, `user_id`, `event_id`, `title`, `message`, `type`, `link`, `read_at`, `created_at` | In-app notification alerts |
-| `daily_metrics` | `id`, `repo_id`, `metric_date`, `metric_name`, `value` | 14-day derived repository time-series analytics |
-| `job_runs` | `id`, `job_type`, `payload`, `status`, `attempts`, `max_attempts`, `error`, `next_retry_at` | Worker observability & dead-letter queue |
+## Automatic Legacy Schema Reconciliation
 
----
-
-## 2. Unique & Composite Indexes
-
-- `idx_users_email_unique` & `idx_users_username_unique` on `users(email)` / `users(username)`
-- `idx_organizations_slug_unique` on `organizations(slug)`
-- `idx_org_members_org_user_unique` on `organization_members(org_id, user_id)`
-- `idx_repositories_github_id_unique` on `repositories(github_id)`
-- `idx_github_events_delivery_id_unique` on `github_events(delivery_id)` for strict webhook idempotency
-- `idx_issues_repo_state` on `issues(repo_id, state)`
-- `idx_prs_repo_state_created` on `pull_requests(repo_id, state, created_at)`
-- `idx_notifications_user_read_created` on `notifications(user_id, read_at, created_at)`
-- `idx_tasks_assignee_status_due` on `tasks(assignee_id, status, due_at)`
-- `idx_daily_metrics_repo_date` on `daily_metrics(repo_id, metric_date)`
-- `idx_job_runs_status_retry` on `job_runs(status, next_retry_at)`
+When starting against an existing SQLite or PostgreSQL database created by older DevNest backends (Node/Sequelize, Go/GORM, or Spring/Hibernate), `reconcile_legacy_schema()` + `_sync_missing_columns()` + `ensure_unique_indexes()` safely perform:
+- Renaming legacy split columns (`git_hub_username` -> `github_username`, `git_hub_token` -> `github_token`, `git_hub_id` -> `github_id`, `c_i_reliability` -> `ci_reliability`, `c_i_state` -> `ci_state`, `a_i_category` -> `ai_category`, etc.).
+- Normalizing mixed SQLite timestamp formats (`+00:00` / ISO `T...Z`) into standard UTC strings parsed cleanly by `UTCDateTime`.
+- Adding newly introduced nullable/defaulted ORM columns via `ALTER TABLE ... ADD COLUMN` without dropping existing user data.
+- Dropping overly restrictive legacy constraints on `users` and creating scoped composite unique indexes.

@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback } from 'react';
 import {
   apiRequest,
+  ApiError,
   type User,
   type Organization,
   type Repository,
@@ -13,69 +14,116 @@ import {
   type DashboardData,
   type RepoAnalyticsData,
   type Member,
-} from './api/devpulse';
+  type GitHubStatusData,
+} from './api/devnest';
 import {
-  FALLBACK_ORG,
-  FALLBACK_REPOS,
-  FALLBACK_INBOX,
-  FALLBACK_ISSUES,
-  FALLBACK_PRS,
-  FALLBACK_TASKS,
-  FALLBACK_JOBS,
-  FALLBACK_NOTIFICATIONS,
-  FALLBACK_MEMBERS,
   useServerStatus,
-  buildFallbackAnalytics,
-  buildFallbackDashboard,
-} from './hooks/useDevPulse';
+  createEmptyOrg,
+  createEmptyDashboard,
+  createEmptyAnalytics,
+} from './hooks/useDevNest';
 import { LandingPage } from './components/LandingPage';
 import { AuthPage } from './components/AuthPage';
+import { type AuthMode } from './utils/authValidation';
 import { WorkspaceApp } from './components/WorkspaceApp';
 import { BellIcon } from './components/Icons';
-import './Workspace.css';
 import './App.css';
+import './Workspace.css';
 
 type AppView = 'landing' | 'auth' | 'app';
 
-function parseHashView(hasToken: boolean): { view: AppView; authMode: 'login' | 'register' } {
-  if (typeof window === 'undefined') {
-    return { view: 'landing', authMode: 'login' };
+function extractResetToken(rawHash: string, searchStr: string): string {
+  const hashQ = rawHash.indexOf('?');
+  if (hashQ !== -1) {
+    const hashParams = new URLSearchParams(rawHash.slice(hashQ + 1));
+    const tok = hashParams.get('token');
+    if (tok) return tok.trim();
   }
-  const hash = window.location.hash.toLowerCase();
+  const searchParams = new URLSearchParams(searchStr);
+  return (searchParams.get('token') || '').trim();
+}
+
+function parseHashView(hasToken: boolean): {
+  view: AppView;
+  authMode: AuthMode;
+  resetToken: string;
+} {
+  if (typeof window === 'undefined') {
+    return { view: 'landing', authMode: 'login', resetToken: '' };
+  }
+  const rawHash = window.location.hash || '';
+  const hash = rawHash.split('?')[0].toLowerCase();
+  const resetToken = extractResetToken(rawHash, window.location.search);
+
+  if (hash === '#reset-password') {
+    return { view: 'auth', authMode: 'reset-password', resetToken };
+  }
+  if (hash === '#forgot-password') {
+    return { view: 'auth', authMode: 'forgot-password', resetToken: '' };
+  }
   if (hash === '#app' || hash === '#workspace') {
     if (!hasToken) {
-      return { view: 'auth', authMode: 'register' };
+      return { view: 'auth', authMode: 'register', resetToken: '' };
     }
-    return { view: 'app', authMode: 'login' };
+    return { view: 'app', authMode: 'login', resetToken: '' };
   }
-  // If user already has token and navigates to login/register, keep them signed in on landing page
   if (hasToken && (hash === '#register' || hash === '#auth' || hash === '#login')) {
-    return { view: 'landing', authMode: 'login' };
+    return { view: 'landing', authMode: 'login', resetToken: '' };
   }
   if (hash === '#register') {
-    return { view: 'auth', authMode: 'register' };
+    return { view: 'auth', authMode: 'register', resetToken: '' };
   }
   if (hash === '#auth' || hash === '#login') {
-    return { view: 'auth', authMode: 'login' };
+    return { view: 'auth', authMode: 'login', resetToken: '' };
   }
-  // Default to landing page on root or section anchors
-  return { view: 'landing', authMode: 'login' };
+  return { view: 'landing', authMode: 'login', resetToken: '' };
+}
+
+function readValidStoredToken(): string | null {
+  try {
+    const raw = localStorage.getItem('devnest_token');
+    if (!raw || raw === 'null' || raw === 'undefined') return null;
+    const parts = raw.split('.');
+    if (parts.length !== 3) {
+      localStorage.removeItem('devnest_token');
+      localStorage.removeItem('devnest_user');
+      return null;
+    }
+    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const decoded = JSON.parse(atob(base64)) as { exp?: number };
+    if (decoded && typeof decoded.exp === 'number' && decoded.exp * 1000 <= Date.now()) {
+      localStorage.removeItem('devnest_token');
+      localStorage.removeItem('devnest_user');
+      return null;
+    }
+    return raw;
+  } catch {
+    return null;
+  }
+}
+
+function isAuthError(err: unknown): boolean {
+  if (err instanceof ApiError && err.status === 401) {
+    return true;
+  }
+  const msg = err instanceof Error ? err.message.toLowerCase() : '';
+  return (
+    msg.includes('could not validate credentials') ||
+    msg.includes('user not found') ||
+    msg.includes('unauthorized') ||
+    msg.includes('401')
+  );
 }
 
 export function App() {
   const { online, cacheMode } = useServerStatus();
 
   // Auth & Workspace State
-  const [token, setToken] = useState<string | null>(() => {
-    try {
-      return localStorage.getItem('devpulse_token');
-    } catch {
-      return null;
-    }
-  });
+  const [token, setToken] = useState<string | null>(() => readValidStoredToken());
   const [user, setUser] = useState<User | null>(() => {
+    if (!readValidStoredToken()) return null;
     try {
-      const saved = localStorage.getItem('devpulse_user');
+      const saved = localStorage.getItem('devnest_user');
       if (saved && saved !== 'undefined' && saved !== 'null') {
         const parsed = JSON.parse(saved);
         if (parsed && typeof parsed === 'object') return parsed;
@@ -86,20 +134,19 @@ export function App() {
     return null;
   });
 
-  const isAuthenticated = Boolean(
-    (token || (typeof window !== 'undefined' && localStorage.getItem('devpulse_token'))) &&
-    (user || (typeof window !== 'undefined' && localStorage.getItem('devpulse_user')))
-  );
+  const isAuthenticated = Boolean(token && user);
 
-  // Theme State: 'light' | 'dark' (Resume Palette: #050505 rich black)
+  // Theme State: 'light' | 'dark'
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
     try {
-      const saved = localStorage.getItem('devpulse_theme');
+      const saved = localStorage.getItem('devnest_theme');
       if (saved === 'dark' || saved === 'light') return saved;
       if (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
         return 'dark';
       }
-    } catch {}
+    } catch {
+      // ignore
+    }
     return 'dark';
   });
 
@@ -107,8 +154,10 @@ export function App() {
     setTheme((prev) => {
       const next = prev === 'dark' ? 'light' : 'dark';
       try {
-        localStorage.setItem('devpulse_theme', next);
-      } catch {}
+        localStorage.setItem('devnest_theme', next);
+      } catch {
+        // ignore
+      }
       return next;
     });
   }, []);
@@ -118,25 +167,42 @@ export function App() {
     document.body.setAttribute('data-theme', theme);
   }, [theme]);
 
-  // Navigation / View State with Hash synchronization
   const initialNav = parseHashView(Boolean(token));
   const [currentView, setCurrentView] = useState<AppView>(initialNav.view);
-  const [authMode, setAuthMode] = useState<'login' | 'register'>(initialNav.authMode);
+  const [authMode, setAuthMode] = useState<AuthMode>(initialNav.authMode);
+  const [resetTokenParam, setResetTokenParam] = useState<string>(initialNav.resetToken);
   const [toast, setToast] = useState<string | null>(null);
 
-  // Sync browser tab title
+  const effectiveView: AppView =
+    !isAuthenticated && currentView === 'app'
+      ? 'auth'
+      : isAuthenticated &&
+        currentView === 'auth' &&
+        authMode !== 'reset-password' &&
+        authMode !== 'forgot-password'
+      ? 'landing'
+      : currentView;
+
   useEffect(() => {
-    if (currentView === 'app') {
-      document.title = 'DevPulse • Workspace Dashboard';
-    } else if (currentView === 'auth') {
-      document.title = authMode === 'register' ? 'DevPulse • Sign Up' : 'DevPulse • Sign In';
+    if (effectiveView === 'app') {
+      document.title = 'DevNest • GitHub Activity Dashboard';
+    } else if (effectiveView === 'auth') {
+      if (authMode === 'register') {
+        document.title = 'DevNest • Sign Up';
+      } else if (authMode === 'forgot-password') {
+        document.title = 'DevNest • Forgot Password';
+      } else if (authMode === 'reset-password') {
+        document.title = 'DevNest • Reset Password';
+      } else {
+        document.title = 'DevNest • Sign In';
+      }
     } else {
-      document.title = 'DevPulse • Engineering Platform';
+      document.title = 'DevNest • GitHub Activity & Engineering Telemetry';
     }
-  }, [currentView, authMode]);
+  }, [effectiveView, authMode]);
 
   const navigateTo = useCallback(
-    (view: AppView, mode?: 'login' | 'register', replace: boolean = false) => {
+    (view: AppView, mode?: AuthMode, replace: boolean = false) => {
       if (mode) setAuthMode(mode);
       setCurrentView(view);
       const targetHash =
@@ -145,10 +211,18 @@ export function App() {
           : view === 'auth'
           ? mode === 'register'
             ? '#register'
+            : mode === 'forgot-password'
+            ? '#forgot-password'
+            : mode === 'reset-password'
+            ? '#reset-password'
             : '#login'
           : '#landing';
 
-      if (window.location.hash !== targetHash) {
+      const keepResetQuery =
+        targetHash === '#reset-password' &&
+        window.location.hash.toLowerCase().startsWith('#reset-password?');
+
+      if (!keepResetQuery && window.location.hash !== targetHash) {
         if (replace) {
           const newUrl = `${window.location.pathname}${window.location.search}${targetHash}`;
           window.history.replaceState(null, '', newUrl);
@@ -168,42 +242,72 @@ export function App() {
     }
   }, [token, user, navigateTo]);
 
-  // Guard workspace access: unauthenticated users cannot access 'app'
   useEffect(() => {
-    if (!isAuthenticated && currentView === 'app') {
-      navigateTo('auth', 'register', true);
+    const desiredHash =
+      effectiveView === 'app'
+        ? '#app'
+        : effectiveView === 'auth'
+        ? authMode === 'register'
+          ? '#register'
+          : authMode === 'forgot-password'
+          ? '#forgot-password'
+          : authMode === 'reset-password'
+          ? '#reset-password'
+          : '#login'
+        : '#landing';
+    if (!isAuthenticated && currentView === 'app' && window.location.hash !== desiredHash) {
+      window.history.replaceState(
+        null,
+        '',
+        `${window.location.pathname}${window.location.search}${desiredHash}`
+      );
+    } else if (
+      isAuthenticated &&
+      currentView === 'auth' &&
+      authMode !== 'reset-password' &&
+      authMode !== 'forgot-password' &&
+      window.location.hash !== desiredHash
+    ) {
+      window.history.replaceState(
+        null,
+        '',
+        `${window.location.pathname}${window.location.search}${desiredHash}`
+      );
     }
-  }, [isAuthenticated, currentView, navigateTo]);
-
-  // Guard auth view: authenticated users should not land on login/signup page; stay signed in on landing page
-  useEffect(() => {
-    if (isAuthenticated && currentView === 'auth') {
-      navigateTo('landing', undefined, true);
-    }
-  }, [isAuthenticated, currentView, navigateTo]);
+  }, [isAuthenticated, currentView, effectiveView, authMode]);
 
   useEffect(() => {
     const handleHashChange = () => {
-      const hash = window.location.hash.toLowerCase();
-      const currentToken = token || localStorage.getItem('devpulse_token');
-      const currentUser = user || (function () {
-        try {
-          const s = localStorage.getItem('devpulse_user');
-          return s ? JSON.parse(s) : null;
-        } catch {
-          return null;
-        }
-      })();
+      const rawHash = window.location.hash || '';
+      const hash = rawHash.split('?')[0].toLowerCase();
+      const currentToken = token || readValidStoredToken();
+      const currentUser =
+        user ||
+        (function () {
+          try {
+            const s = localStorage.getItem('devnest_user');
+            return s ? JSON.parse(s) : null;
+          } catch {
+            return null;
+          }
+        })();
       const isAuthed = Boolean(currentToken && currentUser);
 
-      if (hash === '#app' || hash === '#workspace') {
+      if (hash === '#reset-password') {
+        setResetTokenParam(extractResetToken(rawHash, window.location.search));
+        setAuthMode('reset-password');
+        setCurrentView('auth');
+      } else if (hash === '#forgot-password') {
+        setResetTokenParam('');
+        setAuthMode('forgot-password');
+        setCurrentView('auth');
+      } else if (hash === '#app' || hash === '#workspace') {
         if (!isAuthed) {
           navigateTo('auth', 'register', true);
         } else {
           setCurrentView('app');
         }
       } else if (hash === '#register' || hash === '#login' || hash === '#auth') {
-        // When logged in, hitting back to auth redirects to landing page with user signed in
         if (isAuthed) {
           navigateTo('landing', undefined, true);
         } else {
@@ -211,7 +315,6 @@ export function App() {
           setCurrentView('auth');
         }
       } else {
-        // Landing page or section hashes (#features, #board-preview, etc.)
         setCurrentView('landing');
       }
     };
@@ -220,45 +323,28 @@ export function App() {
     return () => window.removeEventListener('hashchange', handleHashChange);
   }, [token, user, navigateTo]);
 
-  const [orgs, setOrganizations] = useState<Organization[]>([FALLBACK_ORG]);
-  const [activeOrg, setActiveOrg] = useState<Organization>(FALLBACK_ORG);
-  const [members, setMembers] = useState<Member[]>(FALLBACK_MEMBERS);
-
-  // Core Domain State
-  const [repos, setRepos] = useState<Repository[]>(FALLBACK_REPOS);
-  const [selectedRepoId, setSelectedRepoId] = useState<number>(1);
-  const [issues, setIssues] = useState<Issue[]>(FALLBACK_ISSUES);
-  const [prs, setPrs] = useState<PullRequest[]>(FALLBACK_PRS);
-  const [inbox, setInbox] = useState<InboxItem[]>(FALLBACK_INBOX);
-  const [tasks, setTasks] = useState<TaskItem[]>(FALLBACK_TASKS);
-  const [jobs, setJobs] = useState<JobRun[]>(FALLBACK_JOBS);
-  const [notifications, setNotifications] = useState<NotificationItem[]>(
-    FALLBACK_NOTIFICATIONS
+  // Real Domain State (initialized clean & empty — zero dummy records)
+  const [orgs, setOrganizations] = useState<Organization[]>(() => [
+    createEmptyOrg(user?.username || ''),
+  ]);
+  const [activeOrg, setActiveOrg] = useState<Organization>(() =>
+    createEmptyOrg(user?.username || '')
   );
+  const [members, setMembers] = useState<Member[]>([]);
+  const [repos, setRepos] = useState<Repository[]>([]);
+  const [selectedRepoId, setSelectedRepoId] = useState<number>(0);
+  const [issues, setIssues] = useState<Issue[]>([]);
+  const [prs, setPrs] = useState<PullRequest[]>([]);
+  const [inbox, setInbox] = useState<InboxItem[]>([]);
+  const [tasks, setTasks] = useState<TaskItem[]>([]);
+  const [jobs, setJobs] = useState<JobRun[]>([]);
+  const [notifications, setNotifications] = useState<NotificationItem[]>([]);
+  const [githubStatus, setGithubStatus] = useState<GitHubStatusData | null>(null);
+  const [loadingSync, setLoadingSync] = useState<boolean>(false);
 
-  // Cache & Analytics State
-  const [localCacheHits, setLocalCacheHits] = useState<number>(3);
-  const [localCacheMisses, setLocalCacheMisses] = useState<number>(1);
-  const [localInvalidations, setLocalInvalidations] = useState<number>(1);
-  const [lastCacheHit, setLastCacheHit] = useState<boolean>(true);
-  const [dashboard, setDashboard] = useState<DashboardData>(() =>
-    buildFallbackDashboard(
-      FALLBACK_REPOS,
-      FALLBACK_INBOX,
-      FALLBACK_TASKS,
-      FALLBACK_JOBS,
-      true,
-      3,
-      1,
-      1
-    )
-  );
-  const [analytics, setAnalytics] = useState<RepoAnalyticsData>(() =>
-    buildFallbackAnalytics(FALLBACK_REPOS[0])
-  );
+  const [dashboard, setDashboard] = useState<DashboardData>(() => createEmptyDashboard());
+  const [analytics, setAnalytics] = useState<RepoAnalyticsData>(() => createEmptyAnalytics());
 
-  // Webhook Simulator State
-  const [lastDeliveryId, setLastDeliveryId] = useState<string>('gh-deliv-init-112');
   const [webhookResult, setWebhookResult] = useState<{
     status: string;
     idempotent: boolean;
@@ -271,76 +357,122 @@ export function App() {
     setToast(msg);
     setTimeout(() => {
       setToast((prev) => (prev === msg ? null : prev));
-    }, 4500);
+    }, 5000);
   }, []);
 
-  // Sync state with live backend when online
-  const syncWithBackend = useCallback(
-    async (overrideToken?: string | null) => {
-      const activeTok = overrideToken !== undefined ? overrideToken : token;
-      if (!activeTok) {
-        return;
-      }
+  const clearExpiredSession = useCallback(
+    (reason = 'Session expired or account not found. Please sign in or create an account.') => {
+      setToken(null);
+      setUser(null);
+      setRepos([]);
+      setIssues([]);
+      setPrs([]);
+      setInbox([]);
+      setTasks([]);
+      setJobs([]);
+      setNotifications([]);
+      setDashboard(createEmptyDashboard());
+      setAnalytics(createEmptyAnalytics());
       try {
-        const [dashRes, orgsRes, reposRes, inboxRes, tasksRes, jobsRes, notifsRes] =
+        localStorage.removeItem('devnest_token');
+        localStorage.removeItem('devnest_user');
+      } catch {
+        // ignore
+      }
+      navigateTo('auth', 'login', true);
+      notify(reason);
+    },
+    [navigateTo, notify]
+  );
+
+  const syncWithBackend = useCallback(
+    async (overrideToken?: string | null, forceRefresh: boolean = false) => {
+      const activeTok = overrideToken !== undefined ? overrideToken : token;
+      if (!activeTok) return;
+
+      setLoadingSync(true);
+      try {
+        // Validate session first so an expired/invalid JWT clears cleanly instead of fanning out 401s
+        const meRes = await apiRequest<User>('/auth/me', {}, activeTok);
+
+        const dashPath = forceRefresh ? '/dashboard?refresh=true' : '/dashboard';
+        const [dashRes, orgsRes, reposRes, inboxRes, tasksRes, jobsRes, notifsRes, ghRes] =
           await Promise.all([
-            apiRequest<DashboardData>('/dashboard', {}, activeTok),
+            apiRequest<DashboardData>(dashPath, {}, activeTok),
             apiRequest<Organization[]>('/organizations', {}, activeTok),
             apiRequest<Repository[]>('/repositories', {}, activeTok),
             apiRequest<{ items: InboxItem[] }>('/inbox?status=all', {}, activeTok),
             apiRequest<TaskItem[]>('/tasks', {}, activeTok),
             apiRequest<{ items: JobRun[] }>('/jobs', {}, activeTok),
             apiRequest<{ items: NotificationItem[] }>('/notifications', {}, activeTok),
+            apiRequest<GitHubStatusData>('/github/status', {}, activeTok).catch(() => null),
           ]);
 
+        setUser(meRes);
+        localStorage.setItem('devnest_user', JSON.stringify(meRes));
         setDashboard(dashRes);
-        setLastCacheHit(dashRes.cache_hit);
+        setGithubStatus(ghRes);
+
         if (orgsRes.length > 0) {
           const orgsWithRole = orgsRes.map((o) => ({
             ...o,
             role: (o.role || 'owner') as 'owner' | 'admin' | 'member',
           }));
           setOrganizations(orgsWithRole);
-          setActiveOrg(orgsWithRole[0]);
+          setActiveOrg((prev) => orgsWithRole.find((o) => o.id === prev.id) || orgsWithRole[0]);
+
+          const targetOrgId = orgsWithRole[0].id;
           const mems = await apiRequest<Member[]>(
-            `/organizations/${orgsRes[0].id}/members`,
+            `/organizations/${targetOrgId}/members`,
             {},
             activeTok
           );
           setMembers(mems);
         }
+
+        setRepos(reposRes);
         if (reposRes.length > 0) {
-          setRepos(reposRes);
-          const targetRepoId = reposRes[0].id;
           setSelectedRepoId((prev) =>
-            reposRes.some((r) => r.id === prev) ? prev : targetRepoId
+            reposRes.some((r) => r.id === prev) ? prev : reposRes[0].id
           );
+        } else {
+          setSelectedRepoId(0);
+          setIssues([]);
+          setPrs([]);
+          setAnalytics(createEmptyAnalytics());
         }
+
         setInbox(inboxRes.items || []);
         setTasks(tasksRes || []);
         setJobs(jobsRes.items || []);
         setNotifications(notifsRes.items || []);
-      } catch {
-        // Fallback simulation mode
+      } catch (err) {
+        if (isAuthError(err)) {
+          clearExpiredSession();
+        }
+      } finally {
+        setLoadingSync(false);
       }
     },
-    [token]
+    [token, clearExpiredSession]
   );
 
   useEffect(() => {
-    if (online && (currentView === 'app' || token)) {
-      syncWithBackend();
-    }
-  }, [online, currentView, token, syncWithBackend]);
+    if (!online || !token || effectiveView !== 'app') return;
+    const timer = setTimeout(() => {
+      void syncWithBackend();
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [online, token, effectiveView, syncWithBackend]);
 
   // Load repository issues, PRs, and analytics whenever selectedRepoId changes
   useEffect(() => {
-    const selectedRepo =
-      repos.find((r) => r.id === selectedRepoId) || repos[0] || FALLBACK_REPOS[0];
-    if (!online || !token) {
-      setAnalytics(buildFallbackAnalytics(selectedRepo));
+    const selectedRepo = repos.find((r) => r.id === selectedRepoId) || repos[0];
+    if (!selectedRepo || !online || !token) {
       return;
     }
+
+    let cancelled = false;
     (async () => {
       try {
         const [issRes, prRes, anaRes] = await Promise.all([
@@ -360,224 +492,205 @@ export function App() {
             token
           ),
         ]);
+        if (cancelled) return;
         setIssues(issRes.items || []);
         setPrs(prRes.items || []);
         setAnalytics(anaRes);
-      } catch {
-        setAnalytics(buildFallbackAnalytics(selectedRepo));
+      } catch (err) {
+        if (cancelled) return;
+        if (isAuthError(err)) {
+          clearExpiredSession();
+          return;
+        }
+        setAnalytics(createEmptyAnalytics(selectedRepo));
       }
     })();
-  }, [selectedRepoId, repos, online, token]);
-
-  // Keep fallback dashboard in sync with local state mutations
-  useEffect(() => {
-    if (!online) {
-      setDashboard(
-        buildFallbackDashboard(
-          repos,
-          inbox,
-          tasks,
-          jobs,
-          lastCacheHit,
-          localCacheHits,
-          localCacheMisses,
-          localInvalidations
-        )
-      );
-    }
-  }, [
-    online,
-    repos,
-    inbox,
-    tasks,
-    jobs,
-    lastCacheHit,
-    localCacheHits,
-    localCacheMisses,
-    localInvalidations,
-  ]);
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedRepoId, repos, online, token, clearExpiredSession]);
 
   // ---- Auth Handlers ----
 
   const handleLogin = async (credentials: { username: string; password: string }) => {
-    if (online) {
-      const loginRes = await apiRequest<{ access_token: string; user: User }>(
-        '/auth/login',
-        {
-          method: 'POST',
-          body: JSON.stringify(credentials),
-        }
-      );
-      setToken(loginRes.access_token);
-      setUser(loginRes.user);
-      localStorage.setItem('devpulse_token', loginRes.access_token);
-      localStorage.setItem('devpulse_user', JSON.stringify(loginRes.user));
-      navigateTo('app', undefined, true);
-      notify(`Welcome back, @${loginRes.user.username}`);
-      syncWithBackend(loginRes.access_token).catch(() => {});
-    } else {
-      const mockUser: User = {
-        id: Date.now(),
-        email: `${credentials.username}@devpulse.dev`,
-        username: credentials.username,
-        name: credentials.username,
-        github_username: credentials.username,
-        avatar_url: `https://api.dicebear.com/7.x/identicon/svg?seed=${credentials.username}`,
-        created_at: new Date().toISOString(),
-      };
-      const simToken = `token-sim-${Date.now()}`;
-      setToken(simToken);
-      localStorage.setItem('devpulse_token', simToken);
-      setUser(mockUser);
-      localStorage.setItem('devpulse_user', JSON.stringify(mockUser));
-      navigateTo('app', undefined, true);
-      notify(`Signed in as @${mockUser.username}`);
+    if (!online) {
+      throw new Error('Backend server is unreachable. Start the API server on port 8000.');
     }
+    const loginRes = await apiRequest<{ access_token: string; user: User }>(
+      '/auth/login',
+      {
+        method: 'POST',
+        body: JSON.stringify(credentials),
+      }
+    );
+    setToken(loginRes.access_token);
+    setUser(loginRes.user);
+    localStorage.setItem('devnest_token', loginRes.access_token);
+    localStorage.setItem('devnest_user', JSON.stringify(loginRes.user));
+    navigateTo('app', undefined, true);
+    notify(`Signed in as @${loginRes.user.username}`);
+    syncWithBackend(loginRes.access_token, true).catch(() => {});
   };
 
   const handleRegister = async (data: {
     email: string;
     username: string;
     name: string;
+    github_username?: string;
     password: string;
+    confirm_password?: string;
   }) => {
-    if (online) {
-      await apiRequest('/auth/register', {
+    if (!online) {
+      throw new Error('Backend server is unreachable. Start the API server on port 8000.');
+    }
+    await apiRequest('/auth/register', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    });
+    const loginRes = await apiRequest<{ access_token: string; user: User }>(
+      '/auth/login',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          username: data.username,
+          password: data.password,
+        }),
+      }
+    );
+    setToken(loginRes.access_token);
+    setUser(loginRes.user);
+    localStorage.setItem('devnest_token', loginRes.access_token);
+    localStorage.setItem('devnest_user', JSON.stringify(loginRes.user));
+    navigateTo('app', undefined, true);
+    notify(`Workspace created for @${loginRes.user.username}`);
+    syncWithBackend(loginRes.access_token, true).catch(() => {});
+  };
+
+  const handleRequestPasswordReset = async (email: string) => {
+    if (!online) {
+      throw new Error('Backend server is unreachable. Start the API server on port 8000.');
+    }
+    return apiRequest<{ message: string; delivery_mode?: string }>(
+      '/auth/forgot-password',
+      {
+        method: 'POST',
+        body: JSON.stringify({ email }),
+      }
+    );
+  };
+
+  const handleVerifyResetToken = async (resetToken: string) => {
+    if (!online) {
+      throw new Error('Backend server is unreachable. Start the API server on port 8000.');
+    }
+    return apiRequest<{ valid: boolean; expires_at?: string }>(
+      '/auth/verify-reset-token',
+      {
+        method: 'POST',
+        body: JSON.stringify({ token: resetToken }),
+      }
+    );
+  };
+
+  const handleResetPassword = async (data: {
+    token: string;
+    password: string;
+    confirm_password: string;
+  }) => {
+    if (!online) {
+      throw new Error('Backend server is unreachable. Start the API server on port 8000.');
+    }
+    const res = await apiRequest<{ message: string }>(
+      '/auth/reset-password',
+      {
         method: 'POST',
         body: JSON.stringify(data),
-      });
-      const loginRes = await apiRequest<{ access_token: string; user: User }>(
-        '/auth/login',
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            username: data.username,
-            password: data.password,
-          }),
-        }
-      );
-      setToken(loginRes.access_token);
-      setUser(loginRes.user);
-      localStorage.setItem('devpulse_token', loginRes.access_token);
-      localStorage.setItem('devpulse_user', JSON.stringify(loginRes.user));
-      navigateTo('app', undefined, true);
-      notify(`Welcome to DevPulse, @${loginRes.user.username}`);
-      syncWithBackend(loginRes.access_token).catch(() => {});
-    } else {
-      const mockUser: User = {
-        id: Date.now(),
-        email: data.email,
-        username: data.username,
-        name: data.name || data.username,
-        github_username: data.username,
-        avatar_url: `https://api.dicebear.com/7.x/identicon/svg?seed=${data.username}`,
-        created_at: new Date().toISOString(),
-      };
-      const simToken = `token-sim-${Date.now()}`;
-      setToken(simToken);
-      localStorage.setItem('devpulse_token', simToken);
-      setUser(mockUser);
-      localStorage.setItem('devpulse_user', JSON.stringify(mockUser));
-      navigateTo('app', undefined, true);
-      notify(`Registered and signed in as @${mockUser.username}`);
-    }
+      }
+    );
+    setResetTokenParam('');
+    notify('Password updated successfully');
+    return res;
   };
 
   const handleLogout = () => {
     setToken(null);
     setUser(null);
-    localStorage.removeItem('devpulse_token');
-    localStorage.removeItem('devpulse_user');
+    setRepos([]);
+    setIssues([]);
+    setPrs([]);
+    setInbox([]);
+    setTasks([]);
+    setJobs([]);
+    setNotifications([]);
+    setDashboard(createEmptyDashboard());
+    setAnalytics(createEmptyAnalytics());
+    localStorage.removeItem('devnest_token');
+    localStorage.removeItem('devnest_user');
     navigateTo('landing');
     notify('Signed out of workspace');
   };
 
   // ---- Domain Handlers ----
 
-  const handleTestCacheHit = async () => {
-    if (online && token) {
-      const dash = await apiRequest<DashboardData>('/dashboard', {}, token);
-      setDashboard(dash);
-      setLastCacheHit(dash.cache_hit);
-      notify(
-        dash.cache_hit
-          ? `Redis Cache HIT on key ${dash.cache_key}`
-          : `Cache MISS — populated ${dash.cache_key} (TTL 60s)`
-      );
-    } else {
-      setLastCacheHit(true);
-      setLocalCacheHits((h) => h + 1);
-      notify('Cache HIT on dashboard:user:1:v1 (0.4ms)');
+  const requireBackend = () => {
+    if (!online || !token) {
+      notify('Backend API is offline or session expired.');
+      return false;
     }
+    return true;
+  };
+
+  const handleSyncWorkspace = async () => {
+    if (!requireBackend()) return;
+    await syncWithBackend(token, true);
+    notify('Dashboard metrics refreshed from live backend');
+  };
+
+  const handleTestCacheHit = async () => {
+    if (!requireBackend()) return;
+    const dash = await apiRequest<DashboardData>('/dashboard', {}, token);
+    setDashboard(dash);
+    notify(
+      dash.cache_hit
+        ? `Cache HIT on key ${dash.cache_key}`
+        : `Cache MISS — populated ${dash.cache_key} (TTL 60s)`
+    );
   };
 
   const handleInvalidateCache = async () => {
-    if (online && token) {
-      await apiRequest('/dashboard/invalidate-cache', { method: 'POST' }, token);
-      const dash = await apiRequest<DashboardData>(
-        '/dashboard?refresh=true',
-        {},
-        token
-      );
-      setDashboard(dash);
-      setLastCacheHit(false);
-      notify('Invalidated dashboard:* cache keys! Fresh data loaded from PostgreSQL.');
-    } else {
-      setLastCacheHit(false);
-      setLocalCacheMisses((m) => m + 1);
-      setLocalInvalidations((inv) => inv + 1);
-      notify('Invalidated cache key dashboard:user:1:v1.');
-    }
+    if (!requireBackend()) return;
+    await apiRequest('/dashboard/invalidate-cache', { method: 'POST' }, token);
+    const dash = await apiRequest<DashboardData>('/dashboard?refresh=true', {}, token);
+    setDashboard(dash);
+    notify('Invalidated dashboard:* cache keys and reloaded from database.');
   };
 
   const handleInboxAction = async (
     item: InboxItem,
     action: 'read' | 'unread' | 'snooze' | 'resolve'
   ) => {
-    if (online && token) {
-      try {
-        const updated = await apiRequest<InboxItem>(
-          `/inbox/${item.id}`,
-          {
-            method: 'PATCH',
-            body: JSON.stringify({ action, snooze_hours: 4 }),
-          },
-          token
-        );
-        setInbox((prev) => prev.map((i) => (i.id === item.id ? updated : i)));
-        notify(`Inbox signal marked as ${updated.status}`);
-        return;
-      } catch {
-        // Fallback below
-      }
-    }
-    const nextStatus =
-      action === 'snooze'
-        ? 'snoozed'
-        : action === 'resolve'
-        ? 'resolved'
-        : action;
-    setInbox((prev) =>
-      prev.map((i) => (i.id === item.id ? { ...i, status: nextStatus } : i))
+    if (!requireBackend()) return;
+    const updated = await apiRequest<InboxItem>(
+      `/inbox/${item.id}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ action, snooze_hours: 4 }),
+      },
+      token
     );
-    notify(`Inbox signal marked as ${nextStatus}`);
+    setInbox((prev) => prev.map((i) => (i.id === item.id ? updated : i)));
+    notify(`Inbox signal marked as ${updated.status}`);
   };
 
   const handleRecomputeInbox = async () => {
-    if (online && token) {
-      const res = await apiRequest<{ items: InboxItem[] }>(
-        '/inbox/recompute',
-        { method: 'POST' },
-        token
-      );
-      setInbox(res.items || []);
-      notify('Recomputed priority scores for all inbox items');
-    } else {
-      setInbox((prev) =>
-        [...prev].sort((a, b) => b.priority_score - a.priority_score)
-      );
-      notify('Recomputed priority scores across workspace signals');
-    }
+    if (!requireBackend()) return;
+    const res = await apiRequest<{ items: InboxItem[] }>(
+      '/inbox/recompute',
+      { method: 'POST' },
+      token
+    );
+    setInbox(res.items || []);
+    notify('Recomputed priority scores from active repositories');
   };
 
   const handleConnectRepo = async (data: {
@@ -586,275 +699,17 @@ export function App() {
     language: string;
     importance: number;
   }) => {
-    if (!data.full_name.trim()) return;
-
-    if (online && token) {
-      try {
-        const res = await apiRequest<{ repository: Repository; sync_job: JobRun }>(
-          '/repositories',
-          {
-            method: 'POST',
-            body: JSON.stringify({
-              org_id: activeOrg.id,
-              ...data,
-            }),
-          },
-          token
-        );
-        setRepos((prev) => [res.repository, ...prev]);
-        setSelectedRepoId(res.repository.id);
-        if (res.sync_job) {
-          setJobs((prev) => [res.sync_job, ...prev]);
-        }
-        notify(`Connected ${res.repository.full_name} and queued initial sync`);
-        setTimeout(() => syncWithBackend(), 900);
-        return;
-      } catch (err: unknown) {
-        notify(err instanceof Error ? err.message : 'Failed to connect repository');
-        return;
-      }
-    }
-
-    const parts = data.full_name.trim().split('/');
-    const owner = parts.length > 1 ? parts[0] : (user?.username || 'developer');
-    const name = parts.length > 1 ? parts[1] : parts[0];
-    const fullName = `${owner}/${name}`;
-    const newRepo: Repository = {
-      id: Date.now(),
-      github_id: Date.now(),
-      org_id: activeOrg.id,
-      full_name: fullName,
-      name,
-      owner,
-      description:
-        data.description ||
-        `Connected GitHub repository ${fullName} monitored by DevPulse`,
-      default_branch: 'main',
-      html_url: `https://github.com/${fullName}`,
-      language: data.language,
-      stars: 19,
-      open_issues_count: 2,
-      open_prs_count: 1,
-      ci_reliability: 96.5,
-      importance: data.importance,
-      last_synced_at: new Date().toISOString(),
-      created_at: new Date().toISOString(),
-    };
-    setRepos((prev) => [newRepo, ...prev]);
-    setSelectedRepoId(newRepo.id);
-    setJobs((prev) => [
-      {
-        id: Date.now(),
-        job_type: 'github.initial_sync',
-        payload: JSON.stringify({ repo_id: newRepo.id, full_name: fullName }),
-        status: 'completed',
-        attempts: 1,
-        max_attempts: 3,
-        error: '',
-        created_at: new Date().toISOString(),
-      },
-      ...prev,
-    ]);
-    notify(`Connected ${fullName} and completed initial sync`);
-  };
-
-  const handleSyncRepo = async (repo: Repository) => {
-    if (online && token) {
-      const res = await apiRequest<{ message: string; job: JobRun }>(
-        `/repositories/${repo.id}/sync`,
-        { method: 'POST' },
-        token
-      );
-      if (res.job) setJobs((prev) => [res.job, ...prev]);
-      notify(res.message);
-      setTimeout(() => syncWithBackend(), 800);
-    } else {
-      const syncJob: JobRun = {
-        id: Date.now(),
-        job_type: 'github.initial_sync',
-        payload: JSON.stringify({ repo_id: repo.id, full_name: repo.full_name }),
-        status: 'completed',
-        attempts: 1,
-        max_attempts: 3,
-        error: '',
-        created_at: new Date().toISOString(),
-      };
-      setJobs((prev) => [syncJob, ...prev]);
-      setRepos((prev) =>
-        prev.map((r) =>
-          r.id === repo.id ? { ...r, last_synced_at: new Date().toISOString() } : r
-        )
-      );
-      notify(`Synced ${repo.full_name} via background worker`);
-    }
-  };
-
-  const handleCreateIssue = async (data: {
-    title: string;
-    body: string;
-    labels: string;
-  }) => {
-    if (!data.title.trim()) return;
-
-    if (online && token) {
-      const created = await apiRequest<Issue>(
-        `/repositories/${selectedRepoId}/issues`,
-        {
-          method: 'POST',
-          body: JSON.stringify(data),
-        },
-        token
-      );
-      setIssues((prev) => [created, ...prev]);
-      notify(
-        `Created Issue #${created.number} (${created.ai_category} • ${created.ai_priority})`
-      );
-      setTimeout(() => syncWithBackend(), 600);
-      return;
-    }
-
-    const text = (data.title + ' ' + data.labels).toLowerCase();
-    const aiCategory = text.includes('sec')
-      ? 'security'
-      : text.includes('perf')
-      ? 'performance'
-      : text.includes('bug')
-      ? 'bug'
-      : 'feature';
-    const aiPriority = aiCategory === 'security' ? 'P0' : aiCategory === 'bug' ? 'P1' : 'P2';
-    const newIss: Issue = {
-      id: Date.now(),
-      repo_id: selectedRepoId,
-      github_id: Date.now(),
-      number: issues.length + 50,
-      title: data.title,
-      body: data.body,
-      state: 'open',
-      labels: data.labels,
-      author_login: user?.username || 'developer',
-      ai_category: aiCategory,
-      ai_priority: aiPriority,
-      ai_summary: `Classified as ${aiCategory} (${aiPriority}) based on title and labels.`,
-      opened_at: new Date().toISOString(),
-      created_at: new Date().toISOString(),
-    };
-    setIssues((prev) => [newIss, ...prev]);
-    notify(`Created Issue #${newIss.number} (${aiCategory})`);
-  };
-
-  const handleToggleIssueState = async (issue: Issue) => {
-    const nextState = issue.state === 'open' ? 'closed' : 'open';
-    if (online && token) {
-      const updated = await apiRequest<Issue>(
-        `/repositories/${issue.repo_id}/issues/${issue.id}`,
-        {
-          method: 'PATCH',
-          body: JSON.stringify({ state: nextState }),
-        },
-        token
-      );
-      setIssues((prev) => prev.map((i) => (i.id === issue.id ? updated : i)));
-      notify(`Issue #${issue.number} marked as ${nextState}`);
-      return;
-    }
-    setIssues((prev) =>
-      prev.map((i) => (i.id === issue.id ? { ...i, state: nextState } : i))
-    );
-    notify(`Issue #${issue.number} marked as ${nextState}`);
-  };
-
-  const handleSimulateWebhook = async (data: {
-    event_type: string;
-    action: string;
-    title: string;
-    duplicate: boolean;
-  }) => {
-    if (online && token) {
+    if (!data.full_name.trim() || !requireBackend()) return;
+    try {
       const res = await apiRequest<{
-        status: string;
-        idempotent: boolean;
-        signature: string;
-        delivery_id: string;
-        message: string;
+        repository: Repository;
+        sync_job: JobRun;
+        source?: string;
+        commits_synced?: number;
+        pulls_synced?: number;
+        issues_synced?: number;
       }>(
-        '/webhooks/github/simulate',
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            repo_id: selectedRepoId,
-            ...data,
-          }),
-        },
-        token
-      );
-      setWebhookResult(res);
-      notify(res.message);
-      setTimeout(() => syncWithBackend(), 800);
-      return;
-    }
-
-    const delivId = data.duplicate ? lastDeliveryId : `gh-deliv-${Date.now()}`;
-    if (!data.duplicate) {
-      setLastDeliveryId(delivId);
-    }
-    const mockSig =
-      'sha256=' +
-      Array.from(delivId + data.event_type)
-        .map((c) => c.charCodeAt(0).toString(16))
-        .join('')
-        .padEnd(64, 'a')
-        .slice(0, 64);
-
-    if (data.duplicate) {
-      setWebhookResult({
-        status: 'duplicate_ignored',
-        idempotent: true,
-        signature: mockSig,
-        delivery_id: delivId,
-        message:
-          'Duplicate delivery ID detected. Idempotency guard prevented duplicate execution.',
-      });
-      notify('Duplicate webhook delivery ignored');
-    } else {
-      setWebhookResult({
-        status: 'accepted',
-        idempotent: false,
-        signature: mockSig,
-        delivery_id: delivId,
-        message:
-          'Webhook HMAC-SHA256 verified, delivery persisted, and worker job enqueued.',
-      });
-      setJobs((prev) => [
-        {
-          id: Date.now(),
-          job_type: 'github.process_event',
-          payload: JSON.stringify({
-            delivery_id: delivId,
-            event_type: data.event_type,
-          }),
-          status: 'completed',
-          attempts: 1,
-          max_attempts: 3,
-          error: '',
-          created_at: new Date().toISOString(),
-        },
-        ...prev,
-      ]);
-      notify('Webhook verified and processed by worker');
-    }
-  };
-
-  const handleCreateTask = async (data: {
-    title: string;
-    description: string;
-    priority: 'low' | 'medium' | 'high' | 'urgent';
-    due_at: string;
-  }) => {
-    if (!data.title.trim()) return;
-
-    if (online && token) {
-      const created = await apiRequest<TaskItem>(
-        '/tasks',
+        '/repositories',
         {
           method: 'POST',
           body: JSON.stringify({
@@ -864,186 +719,290 @@ export function App() {
         },
         token
       );
-      setTasks((prev) => [created, ...prev]);
-      notify('Created task');
-      setTimeout(() => syncWithBackend(), 500);
+      setSelectedRepoId(res.repository.id);
+      await syncWithBackend(token, true);
+      notify(
+        `Connected ${res.repository.full_name} (${res.commits_synced ?? 0} commits, ${res.pulls_synced ?? 0} PRs synced)`
+      );
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : 'Failed to connect repository');
+      throw err;
+    }
+  };
+
+  const handleImportGitHubRepos = async (githubUsername?: string) => {
+    if (!requireBackend()) return;
+    setLoadingSync(true);
+    try {
+      const res = await apiRequest<{
+        github_username: string;
+        imported_count: number;
+        updated_count: number;
+        errors: Array<{ full_name: string; detail: string }>;
+      }>(
+        '/repositories/import-github',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            org_id: activeOrg.id,
+            github_username: githubUsername || user?.github_username || user?.username || '',
+          }),
+        },
+        token
+      );
+      await syncWithBackend(token, true);
+      const errNote = res.errors && res.errors.length > 0 ? ` (${res.errors.length} failed)` : '';
+      notify(
+        `GitHub @${res.github_username}: ${res.imported_count} imported, ${res.updated_count} updated${errNote}`
+      );
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : 'GitHub import failed');
+    } finally {
+      setLoadingSync(false);
+    }
+  };
+
+  const handleSyncRepo = async (repo: Repository) => {
+    if (!requireBackend()) return;
+    setLoadingSync(true);
+    try {
+      const res = await apiRequest<{ message: string; job: JobRun }>(
+        `/repositories/${repo.id}/sync?immediate=true`,
+        { method: 'POST' },
+        token
+      );
+      await syncWithBackend(token, true);
+      notify(res.message);
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : `Failed to sync ${repo.full_name}`);
+    } finally {
+      setLoadingSync(false);
+    }
+  };
+
+  const handleDeleteRepo = async (repo: Repository) => {
+    if (!requireBackend()) return;
+    await apiRequest(`/repositories/${repo.id}`, { method: 'DELETE' }, token);
+    await syncWithBackend(token, true);
+    notify(`Disconnected ${repo.full_name}`);
+  };
+
+  const handleUpdateProfile = async (updates: {
+    name?: string;
+    github_username?: string;
+    github_token?: string;
+  }) => {
+    if (!requireBackend()) return;
+    const updatedUser = await apiRequest<User>(
+      '/auth/me',
+      {
+        method: 'PATCH',
+        body: JSON.stringify(updates),
+      },
+      token
+    );
+    setUser(updatedUser);
+    localStorage.setItem('devnest_user', JSON.stringify(updatedUser));
+    await syncWithBackend(token, true);
+    notify('Saved GitHub account & workspace profile');
+  };
+
+  const handleCreateIssue = async (data: {
+    title: string;
+    body: string;
+    labels: string;
+  }) => {
+    if (!data.title.trim() || !requireBackend()) return;
+    if (!selectedRepoId) {
+      notify('Connect a repository first before opening an issue.');
       return;
     }
+    const created = await apiRequest<Issue>(
+      `/repositories/${selectedRepoId}/issues`,
+      {
+        method: 'POST',
+        body: JSON.stringify(data),
+      },
+      token
+    );
+    setIssues((prev) => [created, ...prev]);
+    notify(`Created Issue #${created.number} (${created.ai_category} • ${created.ai_priority})`);
+    syncWithBackend(token, true).catch(() => {});
+  };
 
-    const created: TaskItem = {
-      id: Date.now(),
-      org_id: activeOrg.id,
-      title: data.title,
-      description: data.description,
-      status: 'todo',
-      priority: data.priority,
-      due_at: new Date(data.due_at || Date.now() + 86400000).toISOString(),
-      created_at: new Date().toISOString(),
-    };
+  const handleToggleIssueState = async (issue: Issue) => {
+    if (!requireBackend()) return;
+    const nextState = issue.state === 'open' ? 'closed' : 'open';
+    const updated = await apiRequest<Issue>(
+      `/repositories/${issue.repo_id}/issues/${issue.id}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ state: nextState }),
+      },
+      token
+    );
+    setIssues((prev) => prev.map((i) => (i.id === issue.id ? updated : i)));
+    notify(`Issue #${issue.number} marked as ${nextState}`);
+    syncWithBackend(token, true).catch(() => {});
+  };
+
+  const handleSimulateWebhook = async (data: {
+    event_type: string;
+    action: string;
+    title: string;
+    duplicate: boolean;
+  }) => {
+    if (!requireBackend()) return;
+    const res = await apiRequest<{
+      status: string;
+      idempotent: boolean;
+      signature: string;
+      delivery_id: string;
+      message: string;
+    }>(
+      '/webhooks/github/simulate',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          repo_id: selectedRepoId,
+          ...data,
+        }),
+      },
+      token
+    );
+    setWebhookResult(res);
+    notify(res.message);
+    setTimeout(() => syncWithBackend(token, true), 700);
+  };
+
+  const handleCreateTask = async (data: {
+    title: string;
+    description: string;
+    priority: 'low' | 'medium' | 'high' | 'urgent';
+    due_at: string;
+  }) => {
+    if (!data.title.trim() || !requireBackend()) return;
+    const created = await apiRequest<TaskItem>(
+      '/tasks',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          org_id: activeOrg.id,
+          ...data,
+        }),
+      },
+      token
+    );
     setTasks((prev) => [created, ...prev]);
-    notify('Created workspace task');
+    notify('Created task');
+    syncWithBackend(token, true).catch(() => {});
   };
 
   const handleUpdateTaskStatus = async (
     task: TaskItem,
     status: 'todo' | 'in_progress' | 'blocked' | 'done'
   ) => {
-    if (online && token) {
-      const updated = await apiRequest<TaskItem>(
-        `/tasks/${task.id}`,
-        {
-          method: 'PATCH',
-          body: JSON.stringify({ status }),
-        },
-        token
-      );
-      setTasks((prev) => prev.map((t) => (t.id === task.id ? updated : t)));
-      notify(`Task updated to ${status}`);
-      return;
-    }
-    setTasks((prev) =>
-      prev.map((t) => (t.id === task.id ? { ...t, status } : t))
+    if (!requireBackend()) return;
+    const updated = await apiRequest<TaskItem>(
+      `/tasks/${task.id}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ status }),
+      },
+      token
     );
+    setTasks((prev) => prev.map((t) => (t.id === task.id ? updated : t)));
     notify(`Task updated to ${status}`);
   };
 
   const handleDeleteTask = async (taskId: number) => {
-    if (online && token) {
-      await apiRequest(`/tasks/${taskId}`, { method: 'DELETE' }, token);
-    }
+    if (!requireBackend()) return;
+    await apiRequest(`/tasks/${taskId}`, { method: 'DELETE' }, token);
     setTasks((prev) => prev.filter((t) => t.id !== taskId));
     notify('Task deleted');
   };
 
   const handleTriggerJob = async (jobType: string, simulateFail: boolean) => {
-    if (online && token) {
-      const job = await apiRequest<JobRun>(
-        '/jobs/trigger',
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            job_type: jobType,
-            repo_id: selectedRepoId,
-            issue_id: issues[0]?.id || 1,
-            simulate_fail: simulateFail,
-          }),
-        },
-        token
-      );
-      setJobs((prev) => [job, ...prev]);
-      notify(
-        simulateFail
-          ? `Triggered ${jobType} with simulated 429 failure and exponential backoff`
-          : `Queued worker job ${jobType}`
-      );
-      setTimeout(() => syncWithBackend(), 1200);
-      setTimeout(() => syncWithBackend(), 3500);
-      return;
-    }
-
-    const newJob: JobRun = {
-      id: Date.now(),
-      job_type: jobType,
-      payload: JSON.stringify({
-        repo_id: selectedRepoId,
-        simulate_fail: simulateFail,
-      }),
-      status: simulateFail ? 'dead_letter' : 'completed',
-      attempts: simulateFail ? 3 : 1,
-      max_attempts: 3,
-      error: simulateFail
-        ? 'GitHub API 429 Too Many Requests: secondary rate limit exceeded'
-        : '',
-      created_at: new Date().toISOString(),
-    };
-    setJobs((prev) => [newJob, ...prev]);
+    if (!requireBackend()) return;
+    const job = await apiRequest<JobRun>(
+      '/jobs/trigger',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          job_type: jobType,
+          repo_id: selectedRepoId,
+          issue_id: issues[0]?.id || 0,
+          simulate_fail: simulateFail,
+        }),
+      },
+      token
+    );
+    setJobs((prev) => [job, ...prev]);
     notify(
       simulateFail
-        ? `Job failed after 3 backoff attempts -> moved to dead_letter`
-        : `Job ${jobType} completed`
+        ? `Triggered ${jobType} with simulated 429 backoff`
+        : `Queued worker job ${jobType}`
     );
+    setTimeout(() => syncWithBackend(token, true), 1200);
   };
 
   const handleRetryJob = async (job: JobRun) => {
-    if (online && token) {
-      const updated = await apiRequest<JobRun>(
-        `/jobs/${job.id}/retry`,
-        { method: 'POST' },
-        token
-      );
-      setJobs((prev) => prev.map((j) => (j.id === job.id ? updated : j)));
-      notify(`Job #${job.id} reset and re-queued`);
-      setTimeout(() => syncWithBackend(), 900);
-      return;
-    }
-    setJobs((prev) =>
-      prev.map((j) =>
-        j.id === job.id
-          ? { ...j, status: 'completed', attempts: 1, error: '' }
-          : j
-      )
+    if (!requireBackend()) return;
+    const updated = await apiRequest<JobRun>(
+      `/jobs/${job.id}/retry`,
+      { method: 'POST' },
+      token
     );
-    notify(`Job #${job.id} retried and completed`);
+    setJobs((prev) => prev.map((j) => (j.id === job.id ? updated : j)));
+    notify(`Job #${job.id} reset and re-queued`);
+    setTimeout(() => syncWithBackend(token, true), 900);
   };
 
   const handleAddMember = async (data: {
     username: string;
     role: 'owner' | 'admin' | 'member';
   }) => {
-    if (!data.username.trim()) return;
-    if (online && token) {
-      try {
-        const added = await apiRequest<Member>(
-          `/organizations/${activeOrg.id}/members`,
-          {
-            method: 'POST',
-            body: JSON.stringify(data),
-          },
-          token
-        );
-        setMembers((prev) => [...prev, added]);
-        notify(`Added @${added.username} as ${added.role}`);
-        return;
-      } catch (err: unknown) {
-        notify(err instanceof Error ? err.message : 'Could not add member');
-        return;
-      }
+    if (!data.username.trim() || !requireBackend()) return;
+    try {
+      const added = await apiRequest<Member>(
+        `/organizations/${activeOrg.id}/members`,
+        {
+          method: 'POST',
+          body: JSON.stringify(data),
+        },
+        token
+      );
+      setMembers((prev) => [...prev, added]);
+      notify(`Added @${added.username} as ${added.role}`);
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : 'Could not add member');
     }
-    const mockMember: Member = {
-      id: Date.now(),
-      user_id: Date.now(),
-      username: data.username,
-      email: `${data.username}@devpulse.dev`,
-      name: data.username,
-      role: data.role,
-      created_at: new Date().toISOString(),
-    };
-    setMembers((prev) => [...prev, mockMember]);
-    notify(`Added @${mockMember.username} (${mockMember.role})`);
   };
 
   const handleMarkNotificationRead = async (id: number) => {
-    if (online && token) {
-      await apiRequest(`/notifications/${id}/read`, { method: 'POST' }, token);
-    }
+    if (!requireBackend()) return;
+    await apiRequest(`/notifications/${id}/read`, { method: 'POST' }, token);
     setNotifications((prev) =>
       prev.map((n) => (n.id === id ? { ...n, read_at: new Date().toISOString() } : n))
     );
   };
 
   const handleMarkAllNotificationsRead = async () => {
-    if (online && token) {
-      await apiRequest('/notifications/mark-all-read', { method: 'POST' }, token);
-    }
+    if (!requireBackend()) return;
+    await apiRequest('/notifications/mark-all-read', { method: 'POST' }, token);
     setNotifications((prev) =>
       prev.map((n) => ({ ...n, read_at: new Date().toISOString() }))
     );
     notify('All notifications marked as read');
   };
 
+  const hasActiveRepo = repos.length > 0;
+  const displayedIssues = hasActiveRepo ? issues : [];
+  const displayedPrs = hasActiveRepo ? prs : [];
+  const displayedAnalytics = hasActiveRepo ? analytics : createEmptyAnalytics();
+
   return (
     <div className="ws-root">
-      {/* Toast Notification Banner */}
       {toast && (
         <div className="ws-toast">
           <BellIcon size={16} />
@@ -1051,8 +1010,7 @@ export function App() {
         </div>
       )}
 
-      {/* Screen 1: Marketing / Product Landing Page */}
-      {currentView === 'landing' && (
+      {effectiveView === 'landing' && (
         <LandingPage
           user={user}
           isAuthenticated={isAuthenticated}
@@ -1064,45 +1022,53 @@ export function App() {
         />
       )}
 
-      {/* Screen 2: Auth Screen (Login / Register) */}
-      {currentView === 'auth' && (
+      {effectiveView === 'auth' && (
         <AuthPage
           initialMode={authMode}
+          initialResetToken={resetTokenParam}
           theme={theme}
           onToggleTheme={toggleTheme}
+          onModeChange={(nextMode) => navigateTo('auth', nextMode)}
           onLogin={handleLogin}
           onRegister={handleRegister}
+          onRequestPasswordReset={handleRequestPasswordReset}
+          onVerifyResetToken={handleVerifyResetToken}
+          onResetPassword={handleResetPassword}
           onBackToLanding={() => navigateTo('landing')}
         />
       )}
 
-      {/* Screen 3: Main Workspace Application Canvas */}
-      {currentView === 'app' && user && (
+      {effectiveView === 'app' && user && (
         <WorkspaceApp
           user={user}
           token={token}
           online={online}
+          loadingSync={loadingSync}
           cacheMode={cacheMode}
+          githubStatus={githubStatus}
           activeOrg={activeOrg}
           orgs={orgs}
           onSelectOrg={setActiveOrg}
           repos={repos}
           selectedRepoId={selectedRepoId}
           onSelectRepoId={setSelectedRepoId}
-          issues={issues}
-          prs={prs}
+          issues={displayedIssues}
+          prs={displayedPrs}
           inbox={inbox}
           tasks={tasks}
           jobs={jobs}
           notifications={notifications}
           members={members}
           dashboard={dashboard}
-          analytics={analytics}
+          analytics={displayedAnalytics}
           theme={theme}
           onToggleTheme={toggleTheme}
           onLogout={handleLogout}
           onGoToLanding={() => navigateTo('landing')}
-          onSyncWorkspace={syncWithBackend}
+          onSyncWorkspace={handleSyncWorkspace}
+          onImportGitHubRepos={handleImportGitHubRepos}
+          onDeleteRepo={handleDeleteRepo}
+          onUpdateProfile={handleUpdateProfile}
           onTestCacheHit={handleTestCacheHit}
           onInvalidateCache={handleInvalidateCache}
           onInboxAction={handleInboxAction}

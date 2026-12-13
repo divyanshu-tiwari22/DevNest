@@ -1,123 +1,28 @@
-# Architecture & System Overview
+# System Architecture
 
-> **Platform Name:** DevPulse (DevNest)
-> **Backend:** Node.js 22 (Express 4 + Sequelize 6 + ioredis 5)
-> **Frontend:** React 19 + TypeScript + Vite
-> **Database:** PostgreSQL 17
-> **Cache / Queue:** Redis 7 (with automatic in-memory fallback)
+DevNest pairs a modular **Python 3.11 FastAPI** ASGI API server with a **React 19 + TypeScript + Vite 8** single-page application.
 
----
-
-## High-Level Architecture
-
-The backend follows a layered, dependency-acyclic CommonJS architecture in `backend/src/`:
+## High-Level Topology
 
 ```
-                  +-----------------------------+
-                  |  Client (React / Vite SPA)  |
-                  +--------------+--------------+
-                                 | HTTP / JSON
-                                 v
-                  +-----------------------------+
-                  |   Express App (:8000)       |
-                  |  helmet + cors + rateLimit  |
-                  +--------------+--------------+
-                                 |
-           +---------------------+---------------------+
-           |                                           |
-           v                                           v
-+---------------------+                     +---------------------+
-|  Auth Middleware    |                     |   Public Routes     |
-|  (JWT + Org RBAC)   |                     |  (/health, /ready,  |
-+----------+----------+                     |   /auth/*, /users,  |
-           |                                |   /webhooks/github) |
-           v                                +----------+----------+
-+---------------------+                                |
-| Protected Routers   |<-------------------------------+
-| & Controllers       |
-+----------+----------+
-           |
-           +------------------------+------------------------+
-           |                        |                        |
-           v                        v                        v
-+------------------+    +----------------------+    +------------------+
-| Service Layer    |    | Cache & Rate Limiter |    | Background Pool  |
-| (UserService,    |    | (ioredis CacheStore  |    | (Retry/Backoff   |
-|  Zod Schemas)    |    |  + memory fallback)  |    |  + DLQ Worker)   |
-+--------+---------+    +----------------------+    +--------+---------+
-         |                                                   |
-         +-------------------------+-------------------------+
-                                   |
-                                   v
-                        +---------------------+
-                        |  Sequelize ORM      |
-                        |  (PostgreSQL 17)    |
-                        +---------------------+
++-----------------------+        HTTP/JSON + Bearer JWT        +-----------------------------+
+|  React 19 SPA (:5173) | -----------------------------------> |  FastAPI ASGI App (:8000)   |
++-----------------------+ <----------------------------------- |  uvicorn + AsyncIO Workers  |
+                               X-Cache, X-RateLimit-*          +-----------------------------+
+                                                                  |        |           |
+                    +---------------------------------------------+        |           +----------------------+
+                    v                                                      v                                  v
+       +-------------------------+                            +-------------------------+        +-------------------------+
+       | PostgreSQL 17 (primary) |                            |   Redis 7 Cache/Queue   |        |  GitHub REST API v3     |
+       | OR SQLite devpulse.db   |                            |   OR Memory Fallback    |        |  + Local .git fallback  |
+       +-------------------------+                            +-------------------------+        +-------------------------+
 ```
 
----
+## Request Execution Flow
 
-## Directory Structure
-
-```
-DevNest/
-├── backend/                               # Active Node.js + Express Backend
-│   ├── src/
-│   │   ├── server.js                      # HTTP server startup & graceful shutdown
-│   │   ├── workerRunner.js                # Standalone background worker process
-│   │   ├── app.js                         # Express app factory & middleware chain
-│   │   ├── config/
-│   │   │   └── config.js                  # Environment & settings loader
-│   │   ├── db/
-│   │   │   └── database.js                # Sequelize lifecycle, table sync, seeder
-│   │   ├── models/
-│   │   │   ├── index.js                   # Model registry exports
-│   │   │   └── models.js                  # All 14 Sequelize relational models
-│   │   ├── schemas/
-│   │   │   └── validationSchemas.js       # Zod request validators & serializers
-│   │   ├── auth/
-│   │   │   └── security.js                # bcryptjs hashing & HS256 JWT helpers
-│   │   ├── cache/
-│   │   │   └── redisCache.js              # ioredis cache-aside, rate limit, queue
-│   │   ├── middleware/
-│   │   │   ├── corsMiddleware.js          # CORS & observability header exposure
-│   │   │   ├── rateLimitMiddleware.js     # Fixed-window IP rate limiter
-│   │   │   └── authMiddleware.js          # Bearer JWT verification & org RBAC
-│   │   ├── services/
-│   │   │   └── userService.js             # User CRUD, registration, login, demo
-│   │   ├── worker/
-│   │   │   └── backgroundWorker.js        # Worker pool, retries, DLQ, inbox scoring
-│   │   ├── controllers/
-│   │   │   ├── authController.js
-│   │   │   ├── usersController.js
-│   │   │   ├── organizationsController.js
-│   │   │   ├── repositoriesController.js
-│   │   │   ├── webhooksController.js
-│   │   │   └── intelligenceController.js
-│   │   ├── routes/
-│   │   │   ├── authRoutes.js
-│   │   │   ├── userRoutes.js
-│   │   │   ├── organizationRoutes.js
-│   │   │   ├── repositoryRoutes.js
-│   │   │   ├── webhookRoutes.js
-│   │   │   └── intelligenceRoutes.js
-│   │   └── tests/
-│   │       └── devpulse.test.js           # Node test runner & Supertest suite
-│   ├── package.json
-│   ├── .env.example
-│   └── .env
-│
-├── frontend/                              # React 19 + TypeScript + Vite SPA
-│   ├── src/
-│   │   ├── api/devpulse.ts                # Typed API client & DTO interfaces
-│   │   ├── hooks/useDevPulse.ts           # Server status hook & fallback dataset
-│   │   ├── components/                    # LandingPage, AuthPage, WorkspaceApp, Charts
-│   │   ├── App.tsx
-│   │   └── main.tsx
-│   ├── package.json
-│   └── vite.config.ts
-│
-├── docs/                                  # Modular Documentation
-├── docker-compose.yml                     # PostgreSQL 17 + Redis 7 services
-└── DOCS.md
-```
+1. **CORSMiddleware** wraps every response (including `401`, `422`, `429`, `500`) and exposes `X-Cache` and `X-RateLimit-*` headers to the frontend SPA.
+2. **RateLimitMiddleware** checks fixed-window per-IP request quotas against Redis (or in-memory buckets when Redis is offline), applying a stricter window for password-reset routes (`/auth/forgot-password`, `/auth/verify-reset-token`, `/auth/reset-password`).
+3. **Authentication Dependency (`get_current_user`)** extracts Bearer HS256 JWT tokens, verifies signature & expiry with `PyJWT`, and resolves the `User` row. Missing or expired credentials return `401 Unauthorized`.
+4. **Workspace RBAC Enforcement (`WorkspaceService`)** guarantees multi-tenant isolation by checking `organization_members` (`owner`, `admin`, `member`, `viewer`) before allowing repository, task, analytics, or project operations.
+5. **Hybrid Cache-Aside (`DashboardService`)** serves `/dashboard` telemetry from Redis/memory for 60 seconds (`X-Cache: HIT` / `X-Cache: MISS`) and invalidates `dashboard:<user_id>:*` whenever repositories, tasks, inbox states, notifications, or webhook events change.
+6. **AsyncIO Worker Pool (`BackgroundWorkerService`)** polls `devnest:jobs:v1` during FastAPI's `lifespan` cycle to process webhook payloads, repository sync jobs, reconciliation runs, and issue triage asynchronously with exponential backoff (`2^attempts` seconds) and `dead_letter` recovery.

@@ -1,64 +1,27 @@
-# Frontend Documentation
+# Frontend Architecture (`frontend/`)
 
-The frontend is located in `frontend/` and is built with **React 19**, **TypeScript**, and **Vite**. It communicates with the DevPulse Node.js + Express backend on `http://localhost:8000` (configurable via `VITE_API_URL`) and supports graceful simulation fallback when the backend is offline.
+DevNest's UI is built with **React 19 + TypeScript + Vite 8** using vanilla CSS variables tuned for GitHub-authentic dark and light palettes.
 
----
-
-## 1. Tech Stack
-
-- **Framework:** React 19
-- **Language:** TypeScript
-- **Build Tool / Dev Server:** Vite
-- **Linting:** ESLint
-
----
-
-## 2. Directory Overview
+## Source Layout
 
 ```
-frontend/
-├── public/                              # Static favicons (favicon.svg, favicon.png, favicon.ico)
-├── src/
-│   ├── api/
-│   │   └── devpulse.ts                  # Typed REST client (`apiRequest`) & TypeScript interfaces
-│   ├── hooks/
-│   │   └── useDevPulse.ts               # Server health polling hook & fallback datasets
-│   ├── components/
-│   │   ├── LandingPage.tsx              # Public product landing page with fixed capsule navbar
-│   │   ├── AuthPage.tsx                 # Login / Sign Up flow with theme toggle & session redirect
-│   │   ├── WorkspaceApp.tsx             # GitHub activity compilation & progress dashboard
-│   │   ├── AnalyticsCharts.tsx          # Velocity, commit, and priority breakdown visualizations
-│   │   └── Icons.tsx                    # SVG icon components
-│   ├── App.tsx                          # Routing, auth state, theme state, and API integration
-│   ├── App.css                          # Landing and auth styling
-│   ├── Workspace.css                    # Dashboard & analytics workspace styling
-│   ├── index.css                        # Global CSS tokens & light/dark mode variables
-│   └── main.tsx                         # React entry point
-├── index.html                           # HTML template & favicon links
-├── package.json                         # Dependencies and scripts
-├── tsconfig.json                        # TypeScript configuration
-└── vite.config.ts                       # Vite configuration
+frontend/src/
+|-- main.tsx                      # React root wrapped with ErrorBoundary
+|-- App.tsx                       # Hash routing (#landing, #login, #register, #forgot-password, #reset-password, #app)
+|-- api/devnest.ts                # Typed REST client parsing FastAPI string/array validation details
+|-- hooks/useDevNest.ts           # Server health polling (/health) and baseline dashboard state constructors
+|-- utils/authValidation.ts       # Password strength, match check, email/username/handle validation
+|-- components/
+    |-- ErrorBoundary.tsx         # Resilient render recovery screen preventing unhandled blank pages
+    |-- LandingPage.tsx           # Public feature overview highlighting Python 3.11 + FastAPI backend modules
+    |-- AuthPage.tsx              # Login, registration (eye toggles + confirm match), forgot & reset password views
+    |-- WorkspaceApp.tsx          # Overview, PRs, Issues, Analytics, Priority Signals, Repos, Webhooks, Settings
+    |-- AnalyticsCharts.tsx       # 14-day cycle time, review latency, CI reliability, and category charts
+    |-- Icons.tsx                 # Custom inline SVG icon suite
 ```
 
----
+## Error Handling & Validation Alignment
 
-## 3. Development Commands
-
-From the `frontend` folder:
-
-```bash
-# Install dependencies
-npm install
-
-# Run local development server (http://localhost:5173)
-npm run dev
-
-# Type-check and build for production
-npm run build
-
-# Preview production build
-npm run preview
-
-# Run lint checks
-npm run lint
-```
+- `frontend/src/api/devnest.ts` handles FastAPI HTTP errors cleanly whether `detail` is returned as a single string or a Pydantic v2 validation array.
+- `WorkspaceApp.tsx` guards searchable text attributes cleanly against null values before running filter predicates, and `ErrorBoundary.tsx` wraps `<App />` so runtime exceptions render an actionable recovery view rather than a blank viewport.
+- Auth forms perform immediate client-side validation synchronized 1:1 with `app/core/validation.py` on the FastAPI backend.

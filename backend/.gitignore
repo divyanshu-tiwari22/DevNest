@@ -1,16 +1,26 @@
-# Logs
-logs
-*.log
-npm-debug.log*
-
-# Dependencies
-node_modules
+# Python & virtualenvs
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.coverage
+htmlcov/
+*.egg-info/
+dist/
+build/
 
 # Environment
 .env
 
-# Coverage & Test artifacts
-coverage
+# Local dev SQLite & test artifacts
+data/
 *.sqlite
+*.sqlite*
 *.db
 
+# IDE & logs
+.idea/
+logs/
+*.log
