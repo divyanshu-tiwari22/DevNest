@@ -292,12 +292,19 @@ def build_database_runtime(settings: Settings) -> DatabaseRuntime:
     import app.models.models  # noqa: F401
 
     logger.info("Synchronizing database schema (%s)...", dialect_name)
-    reconcile_legacy_schema(engine, is_sqlite=is_sqlite)
     try:
-        Base.metadata.create_all(bind=engine)
-        _sync_missing_columns(engine, is_sqlite=is_sqlite)
-        ensure_unique_indexes(engine)
-        logger.info("Database schema sync complete (%s)", dialect_name)
+        if not is_sqlite and _postgres_schema_is_current(engine):
+            logger.info("Database schema already up to date (%s)", dialect_name)
+        else:
+            reconcile_legacy_schema(engine, is_sqlite=is_sqlite)
+            with engine.begin() as conn:
+                if not is_sqlite:
+                    conn.execute(text("SET LOCAL lock_timeout = '3000ms'"))
+                    conn.execute(text("SET LOCAL statement_timeout = '15000ms'"))
+                Base.metadata.create_all(bind=conn)
+            _sync_missing_columns(engine, is_sqlite=is_sqlite)
+            ensure_unique_indexes(engine)
+            logger.info("Database schema sync complete (%s)", dialect_name)
     except Exception as exc:
         if not is_sqlite:
             logger.warning("Database schema initialization deferred or partial: %s", exc)
@@ -319,9 +326,80 @@ def build_database_runtime(settings: Settings) -> DatabaseRuntime:
     )
 
 
+def _postgres_schema_is_current(engine: Engine) -> bool:
+    """Fast lock-free check verifying whether all tables, unique indexes, and key columns exist."""
+    expected_tables = set(Base.metadata.tables.keys())
+    expected_indexes = {
+        "idx_users_email_unique",
+        "idx_users_username_unique",
+        "idx_organizations_slug_unique",
+        "idx_org_members_org_user_unique",
+        "idx_repositories_org_github_unique",
+        "idx_commits_repo_sha_unique",
+        "idx_github_events_delivery_id_unique",
+        "idx_password_reset_tokens_hash_unique",
+    }
+    try:
+        with engine.begin() as conn:
+            conn.execute(text("SET LOCAL statement_timeout = '5000ms'"))
+            existing_tables = {
+                row[0]
+                for row in conn.execute(
+                    text(
+                        "SELECT tablename FROM pg_tables "
+                        "WHERE schemaname = current_schema()"
+                    )
+                ).fetchall()
+            }
+            if not expected_tables.issubset(existing_tables):
+                return False
+
+            existing_indexes = {
+                row[0]
+                for row in conn.execute(
+                    text(
+                        "SELECT indexname FROM pg_indexes "
+                        "WHERE schemaname = current_schema()"
+                    )
+                ).fetchall()
+            }
+            if not expected_indexes.issubset(existing_indexes):
+                return False
+
+            col_rows = conn.execute(
+                text(
+                    "SELECT table_name, column_name FROM information_schema.columns "
+                    "WHERE table_schema = current_schema() "
+                    "AND table_name = ANY(:tables)"
+                ),
+                {"tables": list(expected_tables)},
+            ).fetchall()
+            cols_by_table: dict[str, set[str]] = {}
+            for tbl, col in col_rows:
+                cols_by_table.setdefault(tbl, set()).add(str(col).lower())
+
+            for table_name, table_obj in Base.metadata.tables.items():
+                actual_cols = cols_by_table.get(table_name, set())
+                for col in table_obj.columns:
+                    if col.name.lower() not in actual_cols:
+                        return False
+
+            for table, old_col, _new_col in LEGACY_COLUMN_RENAMES:
+                if old_col.lower() in cols_by_table.get(table, set()):
+                    return False
+
+            return True
+    except Exception as exc:
+        logger.debug("Fast Postgres schema check fell back to full sync: %s", exc)
+        return False
+
+
 def reconcile_legacy_schema(engine: Engine, is_sqlite: bool) -> None:
     """Rename legacy GORM columns and normalize Sequelize SQLite timestamps prior to ORM sync."""
     with engine.begin() as conn:
+        if not is_sqlite:
+            conn.execute(text("SET LOCAL lock_timeout = '3000ms'"))
+            conn.execute(text("SET LOCAL statement_timeout = '10000ms'"))
         try:
             insp = inspect(conn)
             existing_tables = set(insp.get_table_names())
@@ -383,6 +461,9 @@ def reconcile_legacy_schema(engine: Engine, is_sqlite: bool) -> None:
 def _sync_missing_columns(engine: Engine, is_sqlite: bool) -> None:
     """Add any ORM columns missing from pre-existing legacy tables cleanly."""
     with engine.begin() as conn:
+        if not is_sqlite:
+            conn.execute(text("SET LOCAL lock_timeout = '3000ms'"))
+            conn.execute(text("SET LOCAL statement_timeout = '10000ms'"))
         try:
             insp = inspect(conn)
             existing_tables = set(insp.get_table_names())
@@ -436,7 +517,11 @@ def _sync_missing_columns(engine: Engine, is_sqlite: bool) -> None:
 
 def ensure_unique_indexes(engine: Engine) -> None:
     """Guarantee critical unique indexes exist on both new and upgraded schemas."""
+    is_sqlite = engine.dialect.name == "sqlite"
     with engine.begin() as conn:
+        if not is_sqlite:
+            conn.execute(text("SET LOCAL lock_timeout = '3000ms'"))
+            conn.execute(text("SET LOCAL statement_timeout = '10000ms'"))
         for ddl in UNIQUE_INDEX_STATEMENTS:
             try:
                 with conn.begin_nested():
