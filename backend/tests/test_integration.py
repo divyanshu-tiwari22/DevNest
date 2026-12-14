@@ -204,15 +204,22 @@ def _mock_github_fetcher(url: str, _token: str) -> GitHubHttpResponse:
 def test_health_ready_docs_and_auth_flows(tmp_path: Path) -> None:
     client, _app = _build_test_app(tmp_path)
     with client:
+        root_get = client.get("/")
+        assert root_get.status_code == 200
+        assert root_get.json()["status"] == "ok"
+        assert client.head("/").status_code == 200
+
         h = client.get("/health")
         assert h.status_code == 200
         assert h.json()["status"] == "ok"
         assert h.json()["database"] == "SQLite"
         assert "X-RateLimit-Limit" in h.headers
+        assert client.head("/health").status_code == 200
 
         r = client.get("/ready")
         assert r.status_code == 200
         assert r.json()["status"] == "ready"
+        assert client.head("/ready").status_code == 200
 
         assert client.get("/openapi.json").status_code == 200
         assert client.get("/docs").status_code == 200
