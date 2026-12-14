@@ -236,8 +236,10 @@ def build_database_runtime(settings: Settings) -> DatabaseRuntime:
         is_sqlite = True
     else:
         pg_sa_url = _normalize_postgres_url(raw_url)
+        logger.info("Checking PostgreSQL database connectivity...")
         if _can_connect_postgres(pg_sa_url):
             sa_url = pg_sa_url
+            logger.info("PostgreSQL database connection verified")
         elif settings.allow_sqlite_fallback:
             sa_url, is_memory = _to_sqlalchemy_sqlite_url(settings.sqlite_fallback_path)
             is_sqlite = True
@@ -289,11 +291,13 @@ def build_database_runtime(settings: Settings) -> DatabaseRuntime:
     # Ensure model metadata is registered before creating/reconciling tables
     import app.models.models  # noqa: F401
 
+    logger.info("Synchronizing database schema (%s)...", dialect_name)
     reconcile_legacy_schema(engine, is_sqlite=is_sqlite)
     try:
         Base.metadata.create_all(bind=engine)
         _sync_missing_columns(engine, is_sqlite=is_sqlite)
         ensure_unique_indexes(engine)
+        logger.info("Database schema sync complete (%s)", dialect_name)
     except Exception as exc:
         if not is_sqlite:
             logger.warning("Database schema initialization deferred or partial: %s", exc)
@@ -317,16 +321,19 @@ def build_database_runtime(settings: Settings) -> DatabaseRuntime:
 
 def reconcile_legacy_schema(engine: Engine, is_sqlite: bool) -> None:
     """Rename legacy GORM columns and normalize Sequelize SQLite timestamps prior to ORM sync."""
-    try:
-        insp = inspect(engine)
-        existing_tables = set(insp.get_table_names())
-    except Exception as exc:
-        logger.debug("Pre-ORM schema reconciliation skipped: %s", exc)
-        return
-
     with engine.begin() as conn:
+        try:
+            insp = inspect(conn)
+            existing_tables = set(insp.get_table_names())
+        except Exception as exc:
+            logger.debug("Pre-ORM schema reconciliation skipped: %s", exc)
+            return
+
+        if not existing_tables:
+            return
+
         if not is_sqlite:
-            _cleanup_legacy_postgres_constraints(conn)
+            _cleanup_legacy_postgres_constraints(conn, existing_tables)
 
         for table, old_col, new_col in LEGACY_COLUMN_RENAMES:
             if table not in existing_tables:
@@ -339,47 +346,52 @@ def reconcile_legacy_schema(engine: Engine, is_sqlite: bool) -> None:
                 continue
             if old_col.lower() not in cols:
                 continue
-            if new_col.lower() not in cols:
-                conn.execute(text(f"ALTER TABLE {table} RENAME COLUMN {old_col} TO {new_col}"))
-            else:
-                conn.execute(
-                    text(
-                        f"UPDATE {table} SET {new_col} = {old_col} "
-                        f"WHERE {new_col} IS NULL OR CAST({new_col} AS TEXT) = ''"
+            with conn.begin_nested():
+                if new_col.lower() not in cols:
+                    conn.execute(text(f"ALTER TABLE {table} RENAME COLUMN {old_col} TO {new_col}"))
+                else:
+                    conn.execute(
+                        text(
+                            f"UPDATE {table} SET {new_col} = {old_col} "
+                            f"WHERE {new_col} IS NULL OR CAST({new_col} AS TEXT) = ''"
+                        )
                     )
-                )
-                conn.execute(text(f"ALTER TABLE {table} DROP COLUMN {old_col}"))
+                    conn.execute(text(f"ALTER TABLE {table} DROP COLUMN {old_col}"))
 
         if is_sqlite:
             for table, col in SQLITE_DATE_COLUMNS:
                 if table not in existing_tables:
                     continue
                 try:
-                    conn.execute(
-                        text(
-                            f"UPDATE {table} SET {col} = REPLACE({col}, ' +00:00', '') "
-                            f"WHERE {col} LIKE '% +00:00'"
+                    with conn.begin_nested():
+                        conn.execute(
+                            text(
+                                f"UPDATE {table} SET {col} = REPLACE({col}, ' +00:00', '') "
+                                f"WHERE {col} LIKE '% +00:00'"
+                            )
                         )
-                    )
-                    conn.execute(
-                        text(
-                            f"UPDATE {table} SET {col} = REPLACE(REPLACE({col}, 'T', ' '), 'Z', '') "
-                            f"WHERE {col} LIKE '____-__-__T%Z'"
+                        conn.execute(
+                            text(
+                                f"UPDATE {table} SET {col} = REPLACE(REPLACE({col}, 'T', ' '), 'Z', '') "
+                                f"WHERE {col} LIKE '____-__-__T%Z'"
+                            )
                         )
-                    )
                 except Exception:
                     pass
 
 
 def _sync_missing_columns(engine: Engine, is_sqlite: bool) -> None:
     """Add any ORM columns missing from pre-existing legacy tables cleanly."""
-    try:
-        insp = inspect(engine)
-        existing_tables = set(insp.get_table_names())
-    except Exception:
-        return
-
     with engine.begin() as conn:
+        try:
+            insp = inspect(conn)
+            existing_tables = set(insp.get_table_names())
+        except Exception:
+            return
+
+        if not existing_tables:
+            return
+
         for table_name, table_obj in Base.metadata.tables.items():
             if table_name not in existing_tables:
                 continue
@@ -409,12 +421,13 @@ def _sync_missing_columns(engine: Engine, is_sqlite: bool) -> None:
                         default_clause = " DEFAULT ''"
 
                 try:
-                    conn.execute(
-                        text(
-                            f"ALTER TABLE {table_name} ADD COLUMN {col.name} "
-                            f"{col_type_sql}{default_clause}"
+                    with conn.begin_nested():
+                        conn.execute(
+                            text(
+                                f"ALTER TABLE {table_name} ADD COLUMN {col.name} "
+                                f"{col_type_sql}{default_clause}"
+                            )
                         )
-                    )
                 except Exception as exc:
                     logger.debug(
                         "Skipping add column %s.%s: %s", table_name, col.name, exc
@@ -426,29 +439,41 @@ def ensure_unique_indexes(engine: Engine) -> None:
     with engine.begin() as conn:
         for ddl in UNIQUE_INDEX_STATEMENTS:
             try:
-                conn.execute(text(ddl))
+                with conn.begin_nested():
+                    conn.execute(text(ddl))
             except Exception as exc:
                 logger.debug("Skipping index DDL (%s): %s", ddl, exc)
 
 
-def _cleanup_legacy_postgres_constraints(conn: Any) -> None:
-    try:
-        rows = conn.execute(
-            text(
-                "SELECT conname FROM pg_constraint "
-                "WHERE conrelid = 'users'::regclass AND contype = 'u'"
-            )
-        ).fetchall()
-        for (con_name,) in rows:
-            conn.execute(text(f'ALTER TABLE users DROP CONSTRAINT IF EXISTS "{con_name}"'))
-    except Exception:
-        pass
-    for stmt in (
-        "ALTER TABLE IF EXISTS users DROP CONSTRAINT IF EXISTS users_username_key",
-        "ALTER TABLE IF EXISTS users DROP CONSTRAINT IF EXISTS users_email_key",
-        "DROP INDEX IF EXISTS idx_repositories_github_id_unique",
-    ):
+def _cleanup_legacy_postgres_constraints(conn: Any, existing_tables: set[str]) -> None:
+    if "users" in existing_tables:
         try:
-            conn.execute(text(stmt))
-        except Exception:
-            pass
+            with conn.begin_nested():
+                rows = conn.execute(
+                    text(
+                        "SELECT c.conname FROM pg_constraint c "
+                        "JOIN pg_class t ON c.conrelid = t.oid "
+                        "JOIN pg_namespace n ON n.oid = t.relnamespace "
+                        "WHERE n.nspname = current_schema() AND t.relname = 'users' AND c.contype = 'u'"
+                    )
+                ).fetchall()
+                for (con_name,) in rows:
+                    conn.execute(text(f'ALTER TABLE users DROP CONSTRAINT IF EXISTS "{con_name}"'))
+        except Exception as exc:
+            logger.debug("Skipping legacy users unique constraint cleanup: %s", exc)
+
+    if "repositories" in existing_tables:
+        try:
+            with conn.begin_nested():
+                has_idx = conn.execute(
+                    text(
+                        "SELECT 1 FROM pg_indexes "
+                        "WHERE schemaname = current_schema() "
+                        "AND tablename = 'repositories' "
+                        "AND indexname = 'idx_repositories_github_id_unique'"
+                    )
+                ).scalar()
+                if has_idx:
+                    conn.execute(text("DROP INDEX IF EXISTS idx_repositories_github_id_unique"))
+        except Exception as exc:
+            logger.debug("Skipping legacy repository index cleanup: %s", exc)

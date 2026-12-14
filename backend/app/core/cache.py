@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from typing import Any
 
 import redis
+from redis.backoff import NoBackoff
+from redis.retry import Retry
 
 logger = logging.getLogger(__name__)
 
@@ -23,9 +25,14 @@ class HybridCacheStore:
     """Hybrid Redis + thread-safe in-memory fallback cache, rate limiter, and FIFO job queue."""
 
     def __init__(self, raw_redis_url: str = "localhost:6379") -> None:
-        cleaned = (raw_redis_url or "").strip() or "localhost:6379"
-        if cleaned.startswith("redis://"):
-            cleaned = cleaned[len("redis://") :]
+        raw = (raw_redis_url or "").strip() or "localhost:6379"
+        self._full_url: str | None = raw if "://" in raw else None
+
+        cleaned = raw
+        if "://" in cleaned:
+            cleaned = cleaned.split("://", 1)[1]
+        if "@" in cleaned:
+            cleaned = cleaned.rsplit("@", 1)[1]
         if "/" in cleaned:
             cleaned = cleaned.split("/", 1)[0]
         self.redis_addr = cleaned
@@ -67,13 +74,24 @@ class HybridCacheStore:
             if now < self._next_reconnect_at:
                 return
             try:
-                client = redis.Redis(
-                    host=self._host,
-                    port=self._port,
-                    socket_connect_timeout=0.25,
-                    socket_timeout=0.5,
-                    decode_responses=True,
-                )
+                no_retry = Retry(NoBackoff(), 0)
+                if self._full_url:
+                    client = redis.Redis.from_url(
+                        self._full_url,
+                        socket_connect_timeout=0.25,
+                        socket_timeout=0.5,
+                        retry=no_retry,
+                        decode_responses=True,
+                    )
+                else:
+                    client = redis.Redis(
+                        host=self._host,
+                        port=self._port,
+                        socket_connect_timeout=0.25,
+                        socket_timeout=0.5,
+                        retry=no_retry,
+                        decode_responses=True,
+                    )
                 if client.ping():
                     self._client = client
                     logger.info("Connected to Redis at %s", self.redis_addr)
