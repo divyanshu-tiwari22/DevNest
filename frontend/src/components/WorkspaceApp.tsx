@@ -37,9 +37,7 @@ import {
 interface WorkspaceAppProps {
   user: User;
   token: string | null;
-  online: boolean;
   loadingSync?: boolean;
-  cacheMode: string;
   githubStatus?: GitHubStatusData | null;
   activeOrg: Organization;
   orgs: Organization[];
@@ -151,9 +149,7 @@ function renderDiffBadge(additions: number, deletions: number, diffText?: string
 
 export const WorkspaceApp: React.FC<WorkspaceAppProps> = ({
   user,
-  online,
   loadingSync = false,
-  cacheMode,
   githubStatus,
   activeOrg,
   orgs,
@@ -479,14 +475,6 @@ export const WorkspaceApp: React.FC<WorkspaceAppProps> = ({
         </div>
 
         <div className="ws-topbar-right">
-          <div
-            className="ws-cache-badge"
-            title={`Connection: ${online ? 'Online' : 'Offline'} | Cache Mode: ${cacheMode}`}
-          >
-            <span className={`ws-cache-dot ${online ? '' : 'miss'}`} />
-            <span>{online ? 'Online' : 'Offline'}</span>
-          </div>
-
           <div className="ws-search-bar">
             <SearchIcon size={14} className="ws-muted-icon" />
             <input
@@ -2677,8 +2665,7 @@ export const WorkspaceApp: React.FC<WorkspaceAppProps> = ({
                     marginBottom: '16px',
                   }}
                 >
-                  Connection status: <strong>{online ? 'Online' : 'Offline'}</strong> • Cache mode:{' '}
-                  <strong>{cacheMode}</strong> • Last read status:{' '}
+                  Cache mode: <strong>{dashboard.cache_stats?.mode || 'memory-fallback'}</strong> • Last read status:{' '}
                   <strong>{dashboard.cache_hit ? 'HIT' : 'MISS'}</strong>
                 </p>
                 <div style={{ display: 'flex', gap: '10px' }}>

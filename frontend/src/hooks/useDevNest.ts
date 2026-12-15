@@ -1,54 +1,10 @@
-import { useState, useEffect, useCallback } from 'react';
-import {
-  apiRequest,
-  type Organization,
-  type Repository,
-  type HeatmapDay,
-  type DashboardData,
-  type RepoAnalyticsData,
+import type {
+  Organization,
+  Repository,
+  HeatmapDay,
+  DashboardData,
+  RepoAnalyticsData,
 } from '../api/devnest';
-
-export function useServerStatus() {
-  const [online, setOnline] = useState<boolean>(false);
-  const [cacheMode, setCacheMode] = useState<string>('checking...');
-
-  const checkHealth = useCallback(async () => {
-    try {
-      const res = await apiRequest<{ status: string; cache?: string; cache_mode?: string }>('/health');
-      setOnline(res.status === 'ok');
-      setCacheMode(res.cache || res.cache_mode || 'memory-fallback');
-    } catch {
-      setOnline(false);
-      setCacheMode('offline');
-    }
-  }, []);
-
-  useEffect(() => {
-    let active = true;
-    const poll = async () => {
-      try {
-        const res = await apiRequest<{ status: string; cache?: string; cache_mode?: string }>('/health');
-        if (!active) return;
-        setOnline(res.status === 'ok');
-        setCacheMode(res.cache || res.cache_mode || 'memory-fallback');
-      } catch {
-        if (!active) return;
-        setOnline(false);
-        setCacheMode('offline');
-      }
-    };
-    void poll();
-    const id = setInterval(() => {
-      void poll();
-    }, 8000);
-    return () => {
-      active = false;
-      clearInterval(id);
-    };
-  }, []);
-
-  return { online, cacheMode, checkHealth };
-}
 
 export function createEmptyOrg(username = ''): Organization {
   return {

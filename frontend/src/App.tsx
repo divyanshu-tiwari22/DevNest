@@ -14,7 +14,6 @@ import {
   type GitHubStatusData,
 } from './api/devnest';
 import {
-  useServerStatus,
   createEmptyOrg,
   createEmptyDashboard,
 } from './hooks/useDevNest';
@@ -112,8 +111,6 @@ function isAuthError(err: unknown): boolean {
 }
 
 export function App() {
-  const { online, cacheMode, checkHealth } = useServerStatus();
-
   // Auth & Workspace State
   const [token, setToken] = useState<string | null>(() => readValidStoredToken());
   const [user, setUser] = useState<User | null>(() => {
@@ -498,7 +495,6 @@ export function App() {
         body: JSON.stringify(credentials),
       }
     );
-    void checkHealth();
     pendingForceRefreshRef.current = true;
     setToken(loginRes.access_token);
     setUser(loginRes.user);
@@ -530,7 +526,6 @@ export function App() {
         }),
       }
     );
-    void checkHealth();
     pendingForceRefreshRef.current = true;
     setToken(loginRes.access_token);
     setUser(loginRes.user);
@@ -548,7 +543,6 @@ export function App() {
         body: JSON.stringify({ email }),
       }
     );
-    void checkHealth();
     return res;
   };
 
@@ -560,7 +554,6 @@ export function App() {
         body: JSON.stringify({ token: resetToken }),
       }
     );
-    void checkHealth();
     return res;
   };
 
@@ -576,7 +569,6 @@ export function App() {
         body: JSON.stringify(data),
       }
     );
-    void checkHealth();
     setResetTokenParam('');
     notify('Password updated successfully');
     return res;
@@ -890,9 +882,7 @@ export function App() {
         <WorkspaceApp
           user={user}
           token={token}
-          online={online}
           loadingSync={loadingSync}
-          cacheMode={cacheMode}
           githubStatus={githubStatus}
           activeOrg={activeOrg}
           orgs={orgs}

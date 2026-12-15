@@ -1609,29 +1609,6 @@
   width: 100%;
 }
 
-.ws-cache-badge {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  background: #f1f5f9;
-  padding: 4px 10px;
-  border-radius: var(--radius-full);
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--text-secondary);
-}
-
-.ws-cache-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: #16a34a;
-}
-
-.ws-cache-dot.miss {
-  background: #dc2626;
-}
-
 .ws-btn-top-action {
   background: transparent;
   border: none;
@@ -2496,12 +2473,6 @@
 [data-theme="dark"] .ws-nav-dropdown option {
   background: #09090b;
   color: #fafafa;
-}
-
-[data-theme="dark"] .ws-cache-badge {
-  background: #0d0d10;
-  border: 1px solid rgba(255, 255, 255, 0.10);
-  color: #a1a1aa;
 }
 
 [data-theme="dark"] .ws-btn-top-action {
