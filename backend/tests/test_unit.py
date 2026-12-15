@@ -336,3 +336,17 @@ def test_commit_stats_enrichment_and_backfill() -> None:
         assert updated is not None
         assert updated.additions == 47
         assert updated.deletions == 19
+
+
+def test_cors_origin_parsing_handles_quotes_paths_and_bare_hosts() -> None:
+    from app.main import _parse_allowed_origins
+
+    parsed = _parse_allowed_origins(
+        ' "https://devnest-ui.onrender.com/#app" , devnest.vercel.app/ , http://localhost:5173 '
+    )
+    assert parsed == [
+        "https://devnest-ui.onrender.com",
+        "https://devnest.vercel.app",
+        "http://localhost:5173",
+    ]
+    assert _parse_allowed_origins("*") == ["*"]

@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import sys
 from contextlib import asynccontextmanager
+from urllib.parse import urlsplit
 
 import uvicorn
 from fastapi import FastAPI
@@ -21,6 +22,32 @@ from app.workspace.router import router as workspace_router
 logger = logging.getLogger("devnest")
 
 
+def _parse_allowed_origins(raw_frontend_url: str | None) -> list[str]:
+    """Parse comma-separated FRONTEND_URL values into clean CORS origin strings."""
+    origins: list[str] = []
+    seen: set[str] = set()
+    for entry in (raw_frontend_url or "").split(","):
+        cleaned = entry.strip(" \t\r\n\"'").rstrip("/")
+        if not cleaned:
+            continue
+        if cleaned == "*":
+            if "*" not in seen:
+                seen.add("*")
+                origins.append("*")
+            continue
+        candidate = cleaned if "://" in cleaned else f"https://{cleaned}"
+        parsed = urlsplit(candidate)
+        normalized = (
+            f"{parsed.scheme.lower()}://{parsed.netloc}"
+            if parsed.scheme and parsed.netloc
+            else cleaned
+        )
+        if normalized and normalized not in seen:
+            seen.add(normalized)
+            origins.append(normalized)
+    return origins
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     """Build and wire the DevNest FastAPI application, middleware, and workers."""
     resolved_settings = settings or get_settings()
@@ -30,9 +57,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def lifespan(app_instance: FastAPI):
         app_container: AppContainer = app_instance.state.container
         logger.info(
-            "DevNest FastAPI starting (database=%s, cache=%s)",
+            "DevNest FastAPI starting (database=%s, cache=%s, cors_origins=%s)",
             app_container.db_runtime.dialect_name,
             app_container.cache.backend_mode(),
+            _parse_allowed_origins(app_container.settings.frontend_url),
         )
         await app_container.worker_service.start()
         try:
@@ -64,11 +92,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         settings_getter=lambda: container.settings,
     )
 
-    explicit_origins = [
-        origin.strip().rstrip("/")
-        for origin in (resolved_settings.frontend_url or "").split(",")
-        if origin.strip()
-    ]
+    explicit_origins = _parse_allowed_origins(resolved_settings.frontend_url)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=explicit_origins,
