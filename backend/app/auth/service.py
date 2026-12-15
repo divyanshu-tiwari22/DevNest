@@ -322,6 +322,8 @@ class UserService:
         user = db.scalars(
             select(User).where(func.lower(User.email) == email.lower())
         ).first()
+        configured_mode = self._email_service.delivery_mode()
+        response_mode = "console" if configured_mode == "console" else "email"
 
         if user is not None:
             now = datetime.now(timezone.utc)
@@ -360,9 +362,11 @@ class UserService:
                 )
             except Exception as exc:
                 logger.warning("Failed to dispatch password reset email: %s", exc)
+                response_mode = "error"
 
         return {
-            "message": "If an account exists for that email, a password reset link has been sent."
+            "message": "If an account exists for that email, a password reset link has been sent.",
+            "delivery_mode": response_mode,
         }
 
     def verify_reset_token(

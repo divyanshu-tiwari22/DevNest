@@ -81,17 +81,11 @@ export function validateLoginField(
     if (/\s/.test(raw)) {
       return 'Username or email must not contain spaces.';
     }
-    if (raw.includes('@')) {
-      if (raw.length > 254 || !EMAIL_REGEX.test(raw)) {
-        return 'Enter a valid email address (e.g. developer@example.com).';
-      }
-      return '';
+    if (raw.length > 254) {
+      return 'Username or email must not exceed 254 characters.';
     }
-    if (raw.length < 3 || raw.length > 30) {
-      return 'Username must be between 3 and 30 characters.';
-    }
-    if (!USERNAME_REGEX.test(raw)) {
-      return 'Username may only use letters, numbers, ".", "_", or "-" without leading/trailing punctuation.';
+    if (raw.includes('@') && !EMAIL_REGEX.test(raw)) {
+      return 'Enter a valid email address (e.g. developer@example.com).';
     }
     return '';
   }
@@ -99,9 +93,6 @@ export function validateLoginField(
   const pwd = values.password;
   if (!pwd) {
     return 'Password is required.';
-  }
-  if (pwd.length < 8) {
-    return 'Password must be at least 8 characters.';
   }
   if (pwd.length > 128) {
     return 'Password must not exceed 128 characters.';
@@ -275,7 +266,6 @@ export function validateAuthForm(
   const fields: AuthFieldName[] = [
     'email',
     'name',
-    'github_username',
     'username',
     'password',
     'confirmPassword',

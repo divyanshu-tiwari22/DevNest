@@ -25,6 +25,7 @@ from app.models.models import (
     InboxItem,
     Issue,
     JobRun,
+    Notification,
     OrganizationMember,
     Project,
     PullRequest,
@@ -386,8 +387,21 @@ class GitHubSyncService:
         issues_synced = 0
 
         if source == "github_rest":
+            local_stats_by_sha: dict[str, tuple[int, int]] = {}
+            if (
+                local_origin is not None
+                and local_origin.full_name.lower() == full_name.lower()
+            ):
+                for lc in self._local_git.read_local_git_commits(100):
+                    local_stats_by_sha[lc.sha] = (lc.additions, lc.deletions)
+
             commits_synced = self._upsert_remote_commits(
-                db, repo, remote_commits, default_branch
+                db,
+                repo,
+                remote_commits,
+                default_branch,
+                token=token,
+                local_stats_by_sha=local_stats_by_sha,
             )
             pulls_synced = self._upsert_remote_pulls(
                 db, repo, remote_pulls, remote_runs, ci_reliability
@@ -436,6 +450,14 @@ class GitHubSyncService:
         )
         if create_job_record:
             db.add(sync_job)
+            self._emit_sync_notifications(
+                db=db,
+                user_id=user_id,
+                repo=repo,
+                commits_synced=commits_synced,
+                pulls_synced=pulls_synced,
+                issues_synced=issues_synced,
+            )
 
         db.commit()
         db.refresh(repo)
@@ -457,23 +479,162 @@ class GitHubSyncService:
             issues_synced=issues_synced,
         )
 
+    def _emit_notification_unique(
+        self,
+        db: Session,
+        user_id: int,
+        title: str,
+        message: str,
+        notif_type: str,
+        link: str,
+        dedupe_title: bool = False,
+    ) -> None:
+        if dedupe_title:
+            exists = db.scalars(
+                select(Notification.id)
+                .where(
+                    Notification.user_id == user_id,
+                    Notification.title == title[:255],
+                )
+                .limit(1)
+            ).first()
+            if exists is not None:
+                return
+        db.add(
+            Notification(
+                user_id=user_id,
+                title=title[:255],
+                message=message[:500],
+                type=notif_type[:50],
+                link=(link or "")[:500],
+            )
+        )
+
+    def _emit_sync_notifications(
+        self,
+        db: Session,
+        user_id: int,
+        repo: Repository,
+        commits_synced: int,
+        pulls_synced: int,
+        issues_synced: int,
+    ) -> None:
+        if commits_synced > 0:
+            self._emit_notification_unique(
+                db=db,
+                user_id=user_id,
+                title=f"{commits_synced} new commit(s) synced on {repo.full_name}",
+                message=f"Branch {repo.default_branch or 'main'} updated in {repo.full_name}.",
+                notif_type="commit",
+                link=repo.html_url or "",
+            )
+
+        if pulls_synced > 0:
+            recent_prs = list(
+                db.scalars(
+                    select(PullRequest)
+                    .where(PullRequest.repo_id == repo.id)
+                    .order_by(PullRequest.opened_at.desc(), PullRequest.id.desc())
+                    .limit(4)
+                ).all()
+            )
+            for pr in recent_prs:
+                ci_failed = (pr.ci_state or "").lower() == "failure"
+                pr_label = f"PR #{pr.number} ({(pr.state or 'open').upper()}): {pr.title}"
+                if ci_failed:
+                    pr_label = f"CI failing on PR #{pr.number} in {repo.full_name}: {pr.title}"
+                self._emit_notification_unique(
+                    db=db,
+                    user_id=user_id,
+                    title=pr_label,
+                    message=(
+                        f"{repo.full_name} • CI {pr.ci_state or 'success'} • "
+                        f"by @{pr.author_login or 'contributor'}"
+                    ),
+                    notif_type="warning" if ci_failed else "pr",
+                    link=f"{repo.html_url}/pull/{pr.number}" if repo.html_url else "",
+                    dedupe_title=True,
+                )
+
+        if issues_synced > 0:
+            recent_issues = list(
+                db.scalars(
+                    select(Issue)
+                    .where(Issue.repo_id == repo.id)
+                    .order_by(Issue.opened_at.desc(), Issue.id.desc())
+                    .limit(3)
+                ).all()
+            )
+            for iss in recent_issues:
+                self._emit_notification_unique(
+                    db=db,
+                    user_id=user_id,
+                    title=f"Issue #{iss.number} ({(iss.state or 'open').upper()}) in {repo.full_name}: {iss.title}",
+                    message=f"Category: {iss.ai_category or 'feature'} • Priority: {iss.ai_priority or 'medium'}",
+                    notif_type="issue",
+                    link=f"{repo.html_url}/issues/{iss.number}" if repo.html_url else "",
+                    dedupe_title=True,
+                )
+
     def _upsert_remote_commits(
         self,
         db: Session,
         repo: Repository,
         remote_commits: list[dict],
         default_branch: str,
+        token: str = "",
+        local_stats_by_sha: dict[str, tuple[int, int]] | None = None,
     ) -> int:
         if not remote_commits:
             return 0
-        existing_shas = set(
-            db.scalars(select(Commit.sha).where(Commit.repo_id == repo.id)).all()
+        existing_rows = list(
+            db.scalars(select(Commit).where(Commit.repo_id == repo.id)).all()
         )
+        existing_by_sha = {row.sha: row for row in existing_rows}
+        local_stats = local_stats_by_sha or {}
+
+        # GitHub's /commits list endpoint omits `stats`; enrich recent commits via /commits/{sha}.
+        detail_budget = 15 if (token or "").strip() else 6
+        candidate_shas: list[str] = []
+        for item in remote_commits:
+            if len(candidate_shas) >= detail_budget:
+                break
+            sha = str(item.get("sha") or "").strip()[:64]
+            if not sha or sha in local_stats or isinstance(item.get("stats"), dict):
+                continue
+            existing_row = existing_by_sha.get(sha)
+            if existing_row is not None and (
+                int(existing_row.additions or 0) > 0
+                or int(existing_row.deletions or 0) > 0
+            ):
+                continue
+            candidate_shas.append(sha)
+
+        fetched_stats: dict[str, dict[str, int]] = {}
+        if candidate_shas:
+            with ThreadPoolExecutor(max_workers=5) as executor:
+                futures = {
+                    sha: executor.submit(
+                        self._api.fetch_commit_stats, repo.full_name, sha, token
+                    )
+                    for sha in candidate_shas
+                }
+                for sha, fut in futures.items():
+                    try:
+                        res = fut.result()
+                        if res is not None:
+                            fetched_stats[sha] = res
+                    except Exception:
+                        pass
+
+        seen_shas: set[str] = set()
         synced = 0
         for item in remote_commits:
             sha = str(item.get("sha") or "").strip()[:64]
-            if not sha:
+            if not sha or sha in seen_shas:
                 continue
+            seen_shas.add(sha)
+
             commit_obj = item.get("commit") if isinstance(item.get("commit"), dict) else {}
             message_raw = str(commit_obj.get("message") or "Commit").splitlines()[0]
             author_meta = (
@@ -484,31 +645,52 @@ class GitHubSyncService:
             gh_author = (
                 item.get("author") if isinstance(item.get("author"), dict) else {}
             )
-            stats = item.get("stats") if isinstance(item.get("stats"), dict) else {}
+            stats = item.get("stats") if isinstance(item.get("stats"), dict) else None
+            if stats is not None:
+                additions = int(stats.get("additions") or 0)
+                deletions = int(stats.get("deletions") or 0)
+            elif sha in local_stats:
+                additions, deletions = local_stats[sha]
+            elif sha in fetched_stats:
+                additions = fetched_stats[sha]["additions"]
+                deletions = fetched_stats[sha]["deletions"]
+            else:
+                additions = 0
+                deletions = 0
 
+            html_url = str(item.get("html_url") or "")[:500]
             committed_at = (
                 parse_gh_timestamp(author_meta.get("date"))
                 or datetime.now(timezone.utc)
             )
-            if sha in existing_shas:
+            existing_row = existing_by_sha.get(sha)
+            if existing_row is not None:
+                if (
+                    int(existing_row.additions or 0) == 0
+                    and int(existing_row.deletions or 0) == 0
+                    and (additions > 0 or deletions > 0)
+                ):
+                    existing_row.additions = additions
+                    existing_row.deletions = deletions
+                if not existing_row.html_url and html_url:
+                    existing_row.html_url = html_url
                 continue
-            existing_shas.add(sha)
 
-            db.add(
-                Commit(
-                    repo_id=repo.id,
-                    sha=sha,
-                    short_sha=sha[:7],
-                    message=message_raw[:500] or "Commit",
-                    author_login=str(gh_author.get("login") or "")[:100],
-                    author_name=str(author_meta.get("name") or "")[:120],
-                    branch=default_branch[:100] or "main",
-                    html_url=str(item.get("html_url") or "")[:500],
-                    additions=int(stats.get("additions") or 0),
-                    deletions=int(stats.get("deletions") or 0),
-                    committed_at=committed_at,
-                )
+            new_commit = Commit(
+                repo_id=repo.id,
+                sha=sha,
+                short_sha=sha[:7],
+                message=message_raw[:500] or "Commit",
+                author_login=str(gh_author.get("login") or "")[:100],
+                author_name=str(author_meta.get("name") or "")[:120],
+                branch=default_branch[:100] or "main",
+                html_url=html_url,
+                additions=additions,
+                deletions=deletions,
+                committed_at=committed_at,
             )
+            db.add(new_commit)
+            existing_by_sha[sha] = new_commit
             synced += 1
         db.flush()
         return synced
@@ -831,7 +1013,7 @@ class GitHubSyncService:
         if prof_status in (403, 429) or repos_status in (403, 429):
             detail = repos_err or prof_err or "rate limit reached"
             raise BadRequestError(
-                f"GitHub API rate limit exceeded ({detail}). Add a GitHub Personal Access Token in Project Settings or retry shortly."
+                f"GitHub API rate limit exceeded ({detail}). Add a GitHub Personal Access Token in Profile or retry shortly."
             )
         if not remote_repos and remote_profile is None:
             raise BadRequestError(
@@ -862,10 +1044,32 @@ class GitHubSyncService:
             item
             for item in remote_repos
             if not item.get("archived") and "/" in str(item.get("full_name") or "")
-        ][:50]
+        ]
+        seen_names = {
+            str(item.get("full_name") or "").strip().lower() for item in non_archived
+        }
+
+        if gh_username:
+            participated_names = self._api.fetch_user_participated_repo_names(
+                gh_username, token
+            )
+            participated_cap = 20 if token else 8
+            fetched_extra = 0
+            for ext_name in participated_names:
+                if ext_name.lower() in seen_names:
+                    continue
+                if fetched_extra >= participated_cap:
+                    break
+                ext_repo = self._api.fetch_repo(ext_name, token)
+                fetched_extra += 1
+                if ext_repo and not ext_repo.get("archived"):
+                    seen_names.add(ext_name.lower())
+                    non_archived.append(ext_repo)
+
+        non_archived = non_archived[:100]
 
         # Full REST sync consumes 5 requests/repo, so cap unauthenticated deep-syncs to 5
-        # and still import all remaining repositories immediately using listing metadata.
+        # and still import all remaining owned, forked, and participated repos cleanly.
         deep_sync_limit = 15 if token else 5
 
         for idx, item in enumerate(non_archived):
@@ -904,6 +1108,20 @@ class GitHubSyncService:
                     imported.append(repo_dto)
             except Exception as exc:
                 errors.append(ImportErrorDto(full_name=full_name, detail=str(exc)))
+
+        if imported or updated:
+            self._emit_notification_unique(
+                db=db,
+                user_id=user.id,
+                title=f"GitHub sync completed for @{gh_username or 'account'}",
+                message=(
+                    f"Imported {len(imported)} and refreshed {len(updated)} "
+                    "repositories (owned, forked, and participated)."
+                ),
+                notif_type="sync",
+                link=profile_dto.html_url if profile_dto else "",
+            )
+            db.commit()
 
         self._inbox_scoring.recompute_developer_inbox(db, user.id, req.org_id)
         invalidate_org_dashboard_caches(db, self._cache, req.org_id)
@@ -1109,6 +1327,14 @@ class GitHubSyncService:
             )
             or 0
         )
+        self._emit_notification_unique(
+            db=db,
+            user_id=user.id,
+            title=f"Opened Issue #{next_num} in {repo.full_name}: {title}",
+            message=f"Classified as {cat} ({prio}).",
+            notif_type="issue",
+            link=f"{repo.html_url}/issues/{next_num}" if repo.html_url else "",
+        )
         db.commit()
         db.refresh(issue)
 
@@ -1163,6 +1389,14 @@ class GitHubSyncService:
                 .where(Issue.repo_id == repo.id, Issue.state == "open")
             )
             or 0
+        )
+        self._emit_notification_unique(
+            db=db,
+            user_id=current_user_id,
+            title=f"Issue #{issue.number} marked {issue.state} in {repo.full_name}",
+            message=issue.title,
+            notif_type="issue",
+            link=f"{repo.html_url}/issues/{issue.number}" if repo.html_url else "",
         )
         db.commit()
         db.refresh(issue)

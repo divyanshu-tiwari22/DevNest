@@ -36,6 +36,29 @@ class EmailService:
         """Override email transport cleanly in automated integration tests."""
         self._custom_sender = sender
 
+    def delivery_mode(self) -> str:
+        """Report which email delivery channel is active without hitting external APIs."""
+        if self._custom_sender is not None:
+            return "custom"
+        if (self._settings.resend_api_key or "").strip():
+            return "resend"
+        if (self._settings.smtp_host or "").strip():
+            return "smtp"
+        return "console"
+
+    @staticmethod
+    def _extract_token(reset_url: str) -> str:
+        if "token=" not in reset_url:
+            return ""
+        return reset_url.split("token=", 1)[1].split("&", 1)[0].strip()
+
+    def _effective_from_address(self) -> str:
+        configured = (self._settings.smtp_from or "").strip()
+        smtp_user = (self._settings.smtp_user or "").strip()
+        if (not configured or configured == "no-reply@devnest.local") and "@" in smtp_user:
+            return smtp_user
+        return configured or "no-reply@devnest.local"
+
     def send_password_reset(self, payload: PasswordResetEmailPayload) -> None:
         """Dispatch a password reset email through the active configured provider."""
         if self._custom_sender is not None:
@@ -59,21 +82,28 @@ class EmailService:
         )
 
     def _send_via_resend(self, payload: PasswordResetEmailPayload) -> None:
-        sender_addr = (self._settings.smtp_from or "no-reply@devnest.local").strip()
+        sender_addr = self._effective_from_address()
+        token_code = self._extract_token(payload.reset_url)
         subject = "Reset your DevNest password"
         text_body = (
             f"Hi {payload.username},\n\n"
             f"We received a request to reset your DevNest password.\n"
-            f"Use the link below within {payload.expires_minutes} minutes:\n"
+            f"Open this link within {payload.expires_minutes} minutes:\n"
             f"{payload.reset_url}\n\n"
-            f"If you did not request this change, you can safely ignore this email."
+            + (f"Or copy this reset verification code:\n{token_code}\n\n" if token_code else "")
+            + "If you did not request this change, you can safely ignore this email."
         )
         html_body = (
             f"<p>Hi <strong>{payload.username}</strong>,</p>"
             "<p>We received a request to reset your DevNest password.</p>"
             f'<p><a href="{payload.reset_url}">Reset Password</a> '
             f"(expires in {payload.expires_minutes} minutes)</p>"
-            "<p>If you did not request this change, you can safely ignore this message.</p>"
+            + (
+                f"<p>Verification code: <code>{token_code}</code></p>"
+                if token_code
+                else ""
+            )
+            + "<p>If you did not request this change, you can safely ignore this message.</p>"
         )
 
         with httpx.Client(timeout=10.0) as client:
@@ -94,15 +124,17 @@ class EmailService:
             resp.raise_for_status()
 
     def _send_via_smtp(self, payload: PasswordResetEmailPayload) -> None:
+        token_code = self._extract_token(payload.reset_url)
         msg = EmailMessage()
         msg["Subject"] = "Reset your DevNest password"
-        msg["From"] = (self._settings.smtp_from or "no-reply@devnest.local").strip()
+        msg["From"] = self._effective_from_address()
         msg["To"] = payload.to_email
         msg.set_content(
             f"Hi {payload.username},\n\n"
             f"Reset your DevNest password using this link (expires in {payload.expires_minutes} minutes):\n"
             f"{payload.reset_url}\n\n"
-            "If you did not request this reset, please ignore this email."
+            + (f"Or paste this reset verification code:\n{token_code}\n\n" if token_code else "")
+            + "If you did not request this reset, please ignore this email."
         )
 
         host = self._settings.smtp_host.strip()

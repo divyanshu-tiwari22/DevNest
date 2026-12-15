@@ -256,8 +256,6 @@ export const AuthPage: React.FC<AuthPageProps> = ({
           email: effectiveValues.email.trim(),
           username: effectiveValues.username.trim(),
           name: effectiveValues.name.trim(),
-          github_username:
-            effectiveValues.github_username.trim() || effectiveValues.username.trim(),
           password: effectiveValues.password,
           confirm_password: effectiveValues.confirmPassword,
         });
@@ -298,7 +296,6 @@ export const AuthPage: React.FC<AuthPageProps> = ({
 
   const emailErr = getVisibleError('email');
   const nameErr = getVisibleError('name');
-  const githubErr = getVisibleError('github_username');
   const usernameErr = getVisibleError('username');
   const passwordErr = getVisibleError('password');
   const confirmErr = getVisibleError('confirmPassword');
@@ -400,6 +397,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({
               <rect x="2" y="2" width="28" height="28" rx="8" className="dn-logo-rect" />
               <path
                 d="M8 16h4l3-6 4 12 3-6h6"
+                className="dn-logo-pulse"
                 stroke="#ffffff"
                 strokeWidth="2.5"
                 strokeLinecap="round"
@@ -454,7 +452,12 @@ export const AuthPage: React.FC<AuthPageProps> = ({
               </p>
               {forgotResult.deliveryMode === 'console' && (
                 <p className="auth-banner-note">
-                  Local development mode (SMTP/Resend not configured): open the reset link or copy the reset token printed in the backend server terminal log.
+                  Email delivery is not configured on the backend yet (<code>RESEND_API_KEY</code> or <code>SMTP_HOST</code> / <code>SMTP_USER</code> / <code>SMTP_PASS</code>). Copy the reset token printed in the backend server logs for local testing, or configure Gmail SMTP / Resend in your backend environment variables.
+                </p>
+              )}
+              {forgotResult.deliveryMode === 'error' && (
+                <p className="auth-banner-note">
+                  Email dispatch encountered a provider error on the backend. Check your backend SMTP/Resend credentials and logs.
                 </p>
               )}
             </div>
@@ -529,45 +532,25 @@ export const AuthPage: React.FC<AuthPageProps> = ({
               </div>
             )}
 
-            {/* Full Name + GitHub Handle for Registration */}
+            {/* Full Name for Registration */}
             {mode === 'register' && (
-              <>
-                <div className="auth-field">
-                  <label className="auth-label" htmlFor="auth-name">
-                    Full Name *
-                  </label>
-                  <input
-                    id="auth-name"
-                    type="text"
-                    autoComplete="name"
-                    className={`auth-input ${nameErr ? 'invalid' : ''}`}
-                    placeholder="e.g. Demo Engineer"
-                    value={effectiveValues.name}
-                    onChange={(e) => handleFieldChange('name', e.target.value)}
-                    onBlur={() => handleFieldBlur('name')}
-                    aria-invalid={Boolean(nameErr)}
-                  />
-                  {nameErr && <span className="auth-field-error">{nameErr}</span>}
-                </div>
-
-                <div className="auth-field">
-                  <label className="auth-label" htmlFor="auth-github">
-                    GitHub Handle (optional, to import repositories)
-                  </label>
-                  <input
-                    id="auth-github"
-                    type="text"
-                    autoComplete="off"
-                    className={`auth-input ${githubErr ? 'invalid' : ''}`}
-                    placeholder="e.g. devnest-demo"
-                    value={effectiveValues.github_username}
-                    onChange={(e) => handleFieldChange('github_username', e.target.value)}
-                    onBlur={() => handleFieldBlur('github_username')}
-                    aria-invalid={Boolean(githubErr)}
-                  />
-                  {githubErr && <span className="auth-field-error">{githubErr}</span>}
-                </div>
-              </>
+              <div className="auth-field">
+                <label className="auth-label" htmlFor="auth-name">
+                  Full Name *
+                </label>
+                <input
+                  id="auth-name"
+                  type="text"
+                  autoComplete="name"
+                  className={`auth-input ${nameErr ? 'invalid' : ''}`}
+                  placeholder="e.g. Demo Engineer"
+                  value={effectiveValues.name}
+                  onChange={(e) => handleFieldChange('name', e.target.value)}
+                  onBlur={() => handleFieldBlur('name')}
+                  aria-invalid={Boolean(nameErr)}
+                />
+                {nameErr && <span className="auth-field-error">{nameErr}</span>}
+              </div>
             )}
 
             {/* Username / Email Field for Login or Register */}

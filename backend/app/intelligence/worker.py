@@ -383,14 +383,20 @@ class BackgroundWorkerService:
         notif_type = "info"
         notif_link = repo.html_url if repo and repo.html_url else ""
 
-        if event.event_type == "pull_request":
-            pr_data = body.get("pull_request")
+        if event.event_type in {"pull_request", "merge_request"}:
+            pr_data = (
+                body.get("pull_request")
+                or body.get("merge_request")
+                or body.get("object_attributes")
+            )
+            prefix = "MR" if event.event_type == "merge_request" else "PR"
             pr_title = (
                 str(pr_data.get("title") or "Pull Request")
                 if isinstance(pr_data, dict)
                 else "Pull Request"
             )
-            notif_title = f"PR {action or 'updated'}: {pr_title}"
+            notif_title = f"{prefix} {action or 'updated'}: {pr_title}"
+            notif_type = "warning" if "fail" in pr_title.lower() else "pr"
             if repo is not None and isinstance(pr_data, dict):
                 number = int(pr_data.get("number") or 0)
                 if number > 0:
@@ -440,6 +446,7 @@ class BackgroundWorkerService:
                 else "Issue"
             )
             notif_title = f"Issue {action or 'updated'}: {issue_title}"
+            notif_type = "issue"
             if repo is not None and isinstance(issue_data, dict):
                 number = int(issue_data.get("number") or 0)
                 if number > 0:
@@ -494,6 +501,7 @@ class BackgroundWorkerService:
                 notif_title = f"CI workflow {action or 'completed'} on {repo_name}"
         elif event.event_type == "push":
             notif_title = f"New commits pushed to {repo_name}"
+            notif_type = "commit"
 
         recipient_ids: list[int] = []
         if repo is not None:

@@ -194,8 +194,65 @@ def _mock_github_fetcher(url: str, _token: str) -> GitHubHttpResponse:
                         "html_url": "https://github.com/acme/platform",
                         "language": "Python",
                         "archived": False,
+                    },
+                    {
+                        "id": 987655,
+                        "full_name": "octocat/forked-sdk",
+                        "description": "Forked SDK repo",
+                        "html_url": "https://github.com/octocat/forked-sdk",
+                        "language": "TypeScript",
+                        "fork": True,
+                        "archived": False,
+                    },
+                ]
+            ),
+        )
+    if "/users/octocat/events/public" in url:
+        return GitHubHttpResponse(
+            200,
+            json.dumps(
+                [
+                    {
+                        "type": "PullRequestEvent",
+                        "repo": {"name": "upstream/participated-repo"},
                     }
                 ]
+            ),
+        )
+    if url.endswith("/repos/upstream/participated-repo"):
+        return GitHubHttpResponse(
+            200,
+            json.dumps(
+                {
+                    "id": 987656,
+                    "full_name": "upstream/participated-repo",
+                    "name": "participated-repo",
+                    "owner": {"login": "upstream"},
+                    "description": "External repo contributed via PR",
+                    "default_branch": "main",
+                    "html_url": "https://github.com/upstream/participated-repo",
+                    "language": "Go",
+                    "stargazers_count": 15,
+                    "archived": False,
+                }
+            ),
+        )
+    if url.endswith("/repos/octocat/forked-sdk"):
+        return GitHubHttpResponse(
+            200,
+            json.dumps(
+                {
+                    "id": 987655,
+                    "full_name": "octocat/forked-sdk",
+                    "name": "forked-sdk",
+                    "owner": {"login": "octocat"},
+                    "description": "Forked SDK repo",
+                    "default_branch": "main",
+                    "html_url": "https://github.com/octocat/forked-sdk",
+                    "language": "TypeScript",
+                    "stargazers_count": 3,
+                    "archived": False,
+                }
             ),
         )
     return GitHubHttpResponse(404, '{"message":"Not Found"}')
@@ -511,7 +568,7 @@ def test_rbac_github_sync_cache_webhooks_and_dlq_worker(tmp_path: Path) -> None:
         assert me_patch.status_code == 200
         assert me_patch.json()["name"] == "Owner Updated"
 
-        # Direct @username import normalizes handle and imports repos
+        # Direct @username import normalizes handle and imports owned, forked & participated repos
         gh_import = client.post(
             "/repositories/import-github",
             json={"org_id": org_id, "github_username": "@octocat"},
@@ -520,6 +577,10 @@ def test_rbac_github_sync_cache_webhooks_and_dlq_worker(tmp_path: Path) -> None:
         assert gh_import.status_code == 200
         assert gh_import.json()["github_username"] == "octocat"
         assert gh_import.json()["updated_count"] == 1
+        assert gh_import.json()["imported_count"] == 2
+        imported_names = {r["full_name"] for r in gh_import.json()["imported"]}
+        assert "octocat/forked-sdk" in imported_names
+        assert "upstream/participated-repo" in imported_names
 
         # Frontend alias routes work cleanly
         assert (

@@ -115,6 +115,25 @@ class GitHubApiClient:
             return [item for item in data if isinstance(item, dict)]
         return []
 
+    def fetch_commit_stats(
+        self, full_name: str, sha: str, token: str | None = None
+    ) -> dict[str, int] | None:
+        """Fetch line additions/deletions from GitHub's single-commit endpoint."""
+        clean_sha = (sha or "").strip()
+        if not clean_sha:
+            return None
+        status, data = self.get_json(
+            f"{self._BASE_URL}/repos/{full_name}/commits/{clean_sha}", token
+        )
+        if status == 200 and isinstance(data, dict):
+            stats = data.get("stats")
+            if isinstance(stats, dict):
+                return {
+                    "additions": int(stats.get("additions") or 0),
+                    "deletions": int(stats.get("deletions") or 0),
+                }
+        return None
+
     def fetch_pulls(
         self, full_name: str, per_page: int = 30, token: str | None = None
     ) -> list[dict[str, Any]]:
@@ -187,15 +206,26 @@ class GitHubApiClient:
         resolved_token = self.resolve_token(token)
         cleaned = normalize_github_username(username)
         if resolved_token and not cleaned:
-            url = f"{self._BASE_URL}/user/repos?per_page=100&sort=updated"
+            base_url = (
+                f"{self._BASE_URL}/user/repos"
+                "?affiliation=owner,collaborator,organization_member&per_page=100&sort=updated"
+            )
         elif cleaned:
-            url = f"{self._BASE_URL}/users/{cleaned}/repos?per_page=100&sort=updated"
+            base_url = (
+                f"{self._BASE_URL}/users/{cleaned}/repos"
+                "?type=all&per_page=100&sort=updated"
+            )
         else:
             return 0, [], ""
 
-        status, data = self.get_json(url, token)
+        status, data = self.get_json(base_url, token)
         if status == 200 and isinstance(data, list):
-            return 200, [item for item in data if isinstance(item, dict)], ""
+            repos = [item for item in data if isinstance(item, dict)]
+            if len(repos) == 100:
+                p2_status, p2_data = self.get_json(f"{base_url}&page=2", token)
+                if p2_status == 200 and isinstance(p2_data, list):
+                    repos.extend(item for item in p2_data if isinstance(item, dict))
+            return 200, repos, ""
         err_msg = (
             str(data.get("message") or "")
             if isinstance(data, dict)
@@ -208,3 +238,46 @@ class GitHubApiClient:
     ) -> list[dict[str, Any]]:
         _, repos, _ = self.fetch_user_repos_result(username, token)
         return repos
+
+    def fetch_user_participated_repo_names(
+        self, username: str | None, token: str | None = None
+    ) -> list[str]:
+        """Discover public repositories a user contributed to or interacted with via public events."""
+        cleaned = normalize_github_username(username)
+        if not cleaned:
+            return []
+        status, data = self.get_json(
+            f"{self._BASE_URL}/users/{cleaned}/events/public?per_page=100",
+            token,
+        )
+        if status != 200 or not isinstance(data, list):
+            return []
+
+        allowed_events = {
+            "PushEvent",
+            "PullRequestEvent",
+            "IssuesEvent",
+            "IssueCommentEvent",
+            "PullRequestReviewEvent",
+            "PullRequestReviewCommentEvent",
+            "ForkEvent",
+            "CreateEvent",
+        }
+        seen: set[str] = set()
+        ordered: list[str] = []
+        for event in data:
+            if not isinstance(event, dict):
+                continue
+            if event.get("type") not in allowed_events:
+                continue
+            repo_obj = event.get("repo")
+            if not isinstance(repo_obj, dict):
+                continue
+            full_name = str(repo_obj.get("name") or "").strip()
+            if "/" not in full_name:
+                continue
+            lowered = full_name.lower()
+            if lowered not in seen:
+                seen.add(lowered)
+                ordered.append(full_name)
+        return ordered

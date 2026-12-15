@@ -255,3 +255,84 @@ def test_inbox_scoring_determinism() -> None:
         assert items[0].signal_type == "ci_failure"
         assert items[0].priority_score > items[1].priority_score
         assert "RepoWeight(20)" in (items[0].explanation or "")
+
+
+def test_commit_stats_enrichment_and_backfill() -> None:
+    import json
+    from sqlalchemy import select
+    from app.core.config import Settings
+    from app.github.api_client import GitHubApiClient, GitHubHttpResponse
+    from app.github.local_git import LocalGitService
+    from app.github.sync_service import GitHubSyncService
+    from app.models.models import Commit
+    from app.workspace.service import WorkspaceService
+
+    sha = "abcdef1234567890abcdef1234567890abcdef12"
+
+    def _mock_fetcher(url: str, _token: str) -> GitHubHttpResponse:
+        if f"/commits/{sha}" in url:
+            return GitHubHttpResponse(
+                200,
+                json.dumps({"sha": sha, "stats": {"additions": 47, "deletions": 19}}),
+            )
+        return GitHubHttpResponse(404, "{}")
+
+    engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False})
+    Base.metadata.create_all(bind=engine)
+    SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+
+    api_client = GitHubApiClient(Settings())
+    api_client.set_http_fetcher(_mock_fetcher)
+    sync_service = GitHubSyncService(
+        api_client=api_client,
+        local_git=LocalGitService(),
+        ai_classifier=IssueAiClassifier(),
+        inbox_scoring=InboxScoringService(),
+        workspace_service=WorkspaceService(),
+    )
+
+    with SessionLocal() as db:
+        org = Organization(name="Org", slug="org")
+        db.add(org)
+        db.flush()
+        repo = Repository(
+            github_id=4242,
+            org_id=org.id,
+            full_name="acme/sample",
+            name="sample",
+            owner="acme",
+        )
+        db.add(repo)
+        db.flush()
+
+        # Pre-seed an existing commit with 0/0 stats as previously imported from list endpoint
+        db.add(
+            Commit(
+                repo_id=repo.id,
+                sha=sha,
+                short_sha=sha[:7],
+                message="Initial commit",
+                additions=0,
+                deletions=0,
+                committed_at=datetime.now(timezone.utc),
+            )
+        )
+        db.commit()
+
+        # Remote list payload omits `stats`; sync should backfill via /commits/{sha}
+        remote_list_item = {
+            "sha": sha,
+            "html_url": f"https://github.com/acme/sample/commit/{sha}",
+            "commit": {
+                "message": "Initial commit",
+                "author": {"name": "Dev", "date": "2026-11-10T10:00:00Z"},
+            },
+            "author": {"login": "dev"},
+        }
+        sync_service._upsert_remote_commits(db, repo, [remote_list_item], "main", token="pat")
+        db.commit()
+
+        updated = db.scalar(select(Commit).where(Commit.repo_id == repo.id, Commit.sha == sha))
+        assert updated is not None
+        assert updated.additions == 47
+        assert updated.deletions == 19

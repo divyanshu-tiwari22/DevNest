@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import {
   apiRequest,
   ApiError,
@@ -8,12 +8,8 @@ import {
   type CommitItem,
   type Issue,
   type PullRequest,
-  type InboxItem,
-  type TaskItem,
-  type JobRun,
   type NotificationItem,
   type DashboardData,
-  type RepoAnalyticsData,
   type Member,
   type GitHubStatusData,
 } from './api/devnest';
@@ -21,7 +17,6 @@ import {
   useServerStatus,
   createEmptyOrg,
   createEmptyDashboard,
-  createEmptyAnalytics,
 } from './hooks/useDevNest';
 import { LandingPage } from './components/LandingPage';
 import { AuthPage } from './components/AuthPage';
@@ -337,23 +332,12 @@ export function App() {
   const [repoCommits, setRepoCommits] = useState<CommitItem[]>([]);
   const [issues, setIssues] = useState<Issue[]>([]);
   const [prs, setPrs] = useState<PullRequest[]>([]);
-  const [inbox, setInbox] = useState<InboxItem[]>([]);
-  const [tasks, setTasks] = useState<TaskItem[]>([]);
-  const [jobs, setJobs] = useState<JobRun[]>([]);
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const [githubStatus, setGithubStatus] = useState<GitHubStatusData | null>(null);
   const [loadingSync, setLoadingSync] = useState<boolean>(false);
+  const pendingForceRefreshRef = useRef<boolean>(false);
 
   const [dashboard, setDashboard] = useState<DashboardData>(() => createEmptyDashboard());
-  const [analytics, setAnalytics] = useState<RepoAnalyticsData>(() => createEmptyAnalytics());
-
-  const [webhookResult, setWebhookResult] = useState<{
-    status: string;
-    idempotent: boolean;
-    signature: string;
-    delivery_id: string;
-    message: string;
-  } | null>(null);
 
   const notify = useCallback((msg: string) => {
     setToast(msg);
@@ -369,12 +353,8 @@ export function App() {
       setRepos([]);
       setIssues([]);
       setPrs([]);
-      setInbox([]);
-      setTasks([]);
-      setJobs([]);
       setNotifications([]);
       setDashboard(createEmptyDashboard());
-      setAnalytics(createEmptyAnalytics());
       try {
         localStorage.removeItem('devnest_token');
         localStorage.removeItem('devnest_user');
@@ -398,14 +378,11 @@ export function App() {
         const meRes = await apiRequest<User>('/auth/me', {}, activeTok);
 
         const dashPath = forceRefresh ? '/dashboard?refresh=true' : '/dashboard';
-        const [dashRes, orgsRes, reposRes, inboxRes, tasksRes, jobsRes, notifsRes, ghRes] =
+        const [dashRes, orgsRes, reposRes, notifsRes, ghRes] =
           await Promise.all([
             apiRequest<DashboardData>(dashPath, {}, activeTok),
             apiRequest<Organization[]>('/organizations', {}, activeTok),
             apiRequest<Repository[]>('/repositories', {}, activeTok),
-            apiRequest<{ items: InboxItem[] }>('/inbox?status=all', {}, activeTok),
-            apiRequest<TaskItem[]>('/tasks', {}, activeTok),
-            apiRequest<{ items: JobRun[] }>('/jobs', {}, activeTok),
             apiRequest<{ items: NotificationItem[] }>('/notifications', {}, activeTok),
             apiRequest<GitHubStatusData>('/github/status', {}, activeTok).catch(() => null),
           ]);
@@ -442,12 +419,8 @@ export function App() {
           setRepoCommits([]);
           setIssues([]);
           setPrs([]);
-          setAnalytics(createEmptyAnalytics());
         }
 
-        setInbox(inboxRes.items || []);
-        setTasks(tasksRes || []);
-        setJobs(jobsRes.items || []);
         setNotifications(notifsRes.items || []);
       } catch (err) {
         if (isAuthError(err)) {
@@ -462,13 +435,15 @@ export function App() {
 
   useEffect(() => {
     if (!token || effectiveView !== 'app') return;
+    const force = pendingForceRefreshRef.current;
+    pendingForceRefreshRef.current = false;
     const timer = setTimeout(() => {
-      void syncWithBackend();
+      void syncWithBackend(token, force);
     }, 0);
     return () => clearTimeout(timer);
   }, [token, effectiveView, syncWithBackend]);
 
-  // Load repository commits, issues, PRs, and analytics whenever selectedRepoId changes
+  // Load repository commits, issues, and PRs whenever selectedRepoId changes
   useEffect(() => {
     const selectedRepo = repos.find((r) => r.id === selectedRepoId) || repos[0];
     if (!selectedRepo || !token) {
@@ -478,7 +453,7 @@ export function App() {
     let cancelled = false;
     (async () => {
       try {
-        const [commitRes, issRes, prRes, anaRes] = await Promise.all([
+        const [commitRes, issRes, prRes] = await Promise.all([
           apiRequest<{ items: CommitItem[] }>(
             `/repositories/${selectedRepo.id}/commits?limit=40`,
             {},
@@ -494,17 +469,11 @@ export function App() {
             {},
             token
           ),
-          apiRequest<RepoAnalyticsData>(
-            `/analytics/repositories/${selectedRepo.id}`,
-            {},
-            token
-          ),
         ]);
         if (cancelled) return;
         setRepoCommits(commitRes.items || []);
         setIssues(issRes.items || []);
         setPrs(prRes.items || []);
-        setAnalytics(anaRes);
       } catch (err) {
         if (cancelled) return;
         if (isAuthError(err)) {
@@ -512,7 +481,6 @@ export function App() {
           return;
         }
         setRepoCommits([]);
-        setAnalytics(createEmptyAnalytics(selectedRepo));
       }
     })();
     return () => {
@@ -531,13 +499,13 @@ export function App() {
       }
     );
     void checkHealth();
+    pendingForceRefreshRef.current = true;
     setToken(loginRes.access_token);
     setUser(loginRes.user);
     localStorage.setItem('devnest_token', loginRes.access_token);
     localStorage.setItem('devnest_user', JSON.stringify(loginRes.user));
     navigateTo('app', undefined, true);
     notify(`Signed in as @${loginRes.user.username}`);
-    syncWithBackend(loginRes.access_token, true).catch(() => {});
   };
 
   const handleRegister = async (data: {
@@ -563,13 +531,13 @@ export function App() {
       }
     );
     void checkHealth();
+    pendingForceRefreshRef.current = true;
     setToken(loginRes.access_token);
     setUser(loginRes.user);
     localStorage.setItem('devnest_token', loginRes.access_token);
     localStorage.setItem('devnest_user', JSON.stringify(loginRes.user));
     navigateTo('app', undefined, true);
     notify(`Workspace created for @${loginRes.user.username}`);
-    syncWithBackend(loginRes.access_token, true).catch(() => {});
   };
 
   const handleRequestPasswordReset = async (email: string) => {
@@ -620,12 +588,8 @@ export function App() {
     setRepos([]);
     setIssues([]);
     setPrs([]);
-    setInbox([]);
-    setTasks([]);
-    setJobs([]);
     setNotifications([]);
     setDashboard(createEmptyDashboard());
-    setAnalytics(createEmptyAnalytics());
     localStorage.removeItem('devnest_token');
     localStorage.removeItem('devnest_user');
     navigateTo('landing');
@@ -667,34 +631,6 @@ export function App() {
     notify('Invalidated dashboard:* cache keys and reloaded from database.');
   };
 
-  const handleInboxAction = async (
-    item: InboxItem,
-    action: 'read' | 'unread' | 'snooze' | 'resolve'
-  ) => {
-    if (!requireBackend()) return;
-    const updated = await apiRequest<InboxItem>(
-      `/inbox/${item.id}`,
-      {
-        method: 'PATCH',
-        body: JSON.stringify({ action, snooze_hours: 4 }),
-      },
-      token
-    );
-    setInbox((prev) => prev.map((i) => (i.id === item.id ? updated : i)));
-    notify(`Inbox signal marked as ${updated.status}`);
-  };
-
-  const handleRecomputeInbox = async () => {
-    if (!requireBackend()) return;
-    const res = await apiRequest<{ items: InboxItem[] }>(
-      '/inbox/recompute',
-      { method: 'POST' },
-      token
-    );
-    setInbox(res.items || []);
-    notify('Recomputed priority scores from active repositories');
-  };
-
   const handleConnectRepo = async (data: {
     full_name: string;
     description: string;
@@ -705,7 +641,6 @@ export function App() {
     try {
       const res = await apiRequest<{
         repository: Repository;
-        sync_job: JobRun;
         source?: string;
         commits_synced?: number;
         pulls_synced?: number;
@@ -871,118 +806,6 @@ export function App() {
     syncWithBackend(token, true).catch(() => {});
   };
 
-  const handleSimulateWebhook = async (data: {
-    event_type: string;
-    action: string;
-    title: string;
-    duplicate: boolean;
-  }) => {
-    if (!requireBackend()) return;
-    const res = await apiRequest<{
-      status: string;
-      idempotent: boolean;
-      signature: string;
-      delivery_id: string;
-      message: string;
-    }>(
-      '/webhooks/github/simulate',
-      {
-        method: 'POST',
-        body: JSON.stringify({
-          repo_id: selectedRepoId,
-          ...data,
-        }),
-      },
-      token
-    );
-    setWebhookResult(res);
-    notify(res.message);
-    setTimeout(() => syncWithBackend(token, true), 700);
-  };
-
-  const handleCreateTask = async (data: {
-    title: string;
-    description: string;
-    priority: 'low' | 'medium' | 'high' | 'urgent';
-    due_at: string;
-  }) => {
-    if (!data.title.trim() || !requireBackend()) return;
-    const created = await apiRequest<TaskItem>(
-      '/tasks',
-      {
-        method: 'POST',
-        body: JSON.stringify({
-          org_id: activeOrg.id,
-          ...data,
-        }),
-      },
-      token
-    );
-    setTasks((prev) => [created, ...prev]);
-    notify('Created task');
-    syncWithBackend(token, true).catch(() => {});
-  };
-
-  const handleUpdateTaskStatus = async (
-    task: TaskItem,
-    status: 'todo' | 'in_progress' | 'blocked' | 'done'
-  ) => {
-    if (!requireBackend()) return;
-    const updated = await apiRequest<TaskItem>(
-      `/tasks/${task.id}`,
-      {
-        method: 'PATCH',
-        body: JSON.stringify({ status }),
-      },
-      token
-    );
-    setTasks((prev) => prev.map((t) => (t.id === task.id ? updated : t)));
-    notify(`Task updated to ${status}`);
-  };
-
-  const handleDeleteTask = async (taskId: number) => {
-    if (!requireBackend()) return;
-    await apiRequest(`/tasks/${taskId}`, { method: 'DELETE' }, token);
-    setTasks((prev) => prev.filter((t) => t.id !== taskId));
-    notify('Task deleted');
-  };
-
-  const handleTriggerJob = async (jobType: string, simulateFail: boolean) => {
-    if (!requireBackend()) return;
-    const job = await apiRequest<JobRun>(
-      '/jobs/trigger',
-      {
-        method: 'POST',
-        body: JSON.stringify({
-          job_type: jobType,
-          repo_id: selectedRepoId,
-          issue_id: issues[0]?.id || 0,
-          simulate_fail: simulateFail,
-        }),
-      },
-      token
-    );
-    setJobs((prev) => [job, ...prev]);
-    notify(
-      simulateFail
-        ? `Triggered ${jobType} with simulated 429 backoff`
-        : `Queued worker job ${jobType}`
-    );
-    setTimeout(() => syncWithBackend(token, true), 1200);
-  };
-
-  const handleRetryJob = async (job: JobRun) => {
-    if (!requireBackend()) return;
-    const updated = await apiRequest<JobRun>(
-      `/jobs/${job.id}/retry`,
-      { method: 'POST' },
-      token
-    );
-    setJobs((prev) => prev.map((j) => (j.id === job.id ? updated : j)));
-    notify(`Job #${job.id} reset and re-queued`);
-    setTimeout(() => syncWithBackend(token, true), 900);
-  };
-
   const handleAddMember = async (data: {
     username: string;
     role: 'owner' | 'admin' | 'member';
@@ -1025,7 +848,6 @@ export function App() {
   const displayedCommits = hasActiveRepo ? repoCommits : [];
   const displayedIssues = hasActiveRepo ? issues : [];
   const displayedPrs = hasActiveRepo ? prs : [];
-  const displayedAnalytics = hasActiveRepo ? analytics : createEmptyAnalytics();
 
   return (
     <div className="ws-root">
@@ -1081,13 +903,9 @@ export function App() {
           repoCommits={displayedCommits}
           issues={displayedIssues}
           prs={displayedPrs}
-          inbox={inbox}
-          tasks={tasks}
-          jobs={jobs}
           notifications={notifications}
           members={members}
           dashboard={dashboard}
-          analytics={displayedAnalytics}
           theme={theme}
           onToggleTheme={toggleTheme}
           onLogout={handleLogout}
@@ -1098,19 +916,10 @@ export function App() {
           onUpdateProfile={handleUpdateProfile}
           onTestCacheHit={handleTestCacheHit}
           onInvalidateCache={handleInvalidateCache}
-          onInboxAction={handleInboxAction}
-          onRecomputeInbox={handleRecomputeInbox}
           onConnectRepo={handleConnectRepo}
           onSyncRepo={handleSyncRepo}
           onCreateIssue={handleCreateIssue}
           onToggleIssueState={handleToggleIssueState}
-          onSimulateWebhook={handleSimulateWebhook}
-          webhookResult={webhookResult}
-          onCreateTask={handleCreateTask}
-          onUpdateTaskStatus={handleUpdateTaskStatus}
-          onDeleteTask={handleDeleteTask}
-          onTriggerJob={handleTriggerJob}
-          onRetryJob={handleRetryJob}
           onAddMember={handleAddMember}
           onMarkNotificationRead={handleMarkNotificationRead}
           onMarkAllNotificationsRead={handleMarkAllNotificationsRead}

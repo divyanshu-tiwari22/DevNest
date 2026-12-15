@@ -103,6 +103,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
               <rect x="2" y="2" width="28" height="28" rx="8" className="dn-logo-rect" />
               <path
                 d="M8 16h4l3-6 4 12 3-6h6"
+                className="dn-logo-pulse"
                 stroke="#ffffff"
                 strokeWidth="2.5"
                 strokeLinecap="round"
@@ -152,9 +153,16 @@ export const LandingPage: React.FC<LandingPageProps> = ({
             )}
 
             {!isAuthenticated ? (
-              <button className="lp-btn-primary" onClick={() => onGoToAuth('register')}>
-                {scrolled ? 'Start' : 'Get DevNest Free'}
-              </button>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                {!scrolled && (
+                  <button className="lp-btn-demo" onClick={() => onGoToAuth('login')}>
+                    Sign in
+                  </button>
+                )}
+                <button className="lp-btn-primary" onClick={() => onGoToAuth('register')}>
+                  {scrolled ? 'Start' : 'Get DevNest Free'}
+                </button>
+              </div>
             ) : (
               <div style={{ display: 'flex', alignItems: 'center', gap: '8px', position: 'relative' }}>
                 <button className="lp-btn-demo" onClick={onOpenWorkspace} title="Open Workspace">
@@ -264,7 +272,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
               <div className="lp-showcase-pills">
                 <span className="lp-showcase-pill active">Activity Stream</span>
                 <span className="lp-showcase-pill">Pull Requests</span>
-                <span className="lp-showcase-pill">Progress Analytics</span>
+                <span className="lp-showcase-pill">All Repositories</span>
                 <span className="lp-showcase-pill">Webhooks</span>
               </div>
             </div>
