@@ -14,9 +14,9 @@ export function useServerStatus() {
 
   const checkHealth = useCallback(async () => {
     try {
-      const res = await apiRequest<{ status: string; cache_mode: string }>('/health');
+      const res = await apiRequest<{ status: string; cache?: string; cache_mode?: string }>('/health');
       setOnline(res.status === 'ok');
-      setCacheMode(res.cache_mode || 'redis');
+      setCacheMode(res.cache || res.cache_mode || 'memory-fallback');
     } catch {
       setOnline(false);
       setCacheMode('offline');
@@ -27,10 +27,10 @@ export function useServerStatus() {
     let active = true;
     const poll = async () => {
       try {
-        const res = await apiRequest<{ status: string; cache_mode: string }>('/health');
+        const res = await apiRequest<{ status: string; cache?: string; cache_mode?: string }>('/health');
         if (!active) return;
         setOnline(res.status === 'ok');
-        setCacheMode(res.cache_mode || 'redis');
+        setCacheMode(res.cache || res.cache_mode || 'memory-fallback');
       } catch {
         if (!active) return;
         setOnline(false);

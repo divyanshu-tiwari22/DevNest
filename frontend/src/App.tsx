@@ -116,7 +116,7 @@ function isAuthError(err: unknown): boolean {
 }
 
 export function App() {
-  const { online, cacheMode } = useServerStatus();
+  const { online, cacheMode, checkHealth } = useServerStatus();
 
   // Auth & Workspace State
   const [token, setToken] = useState<string | null>(() => readValidStoredToken());
@@ -513,9 +513,6 @@ export function App() {
   // ---- Auth Handlers ----
 
   const handleLogin = async (credentials: { username: string; password: string }) => {
-    if (!online) {
-      throw new Error('Backend server is unreachable. Start the API server on port 8000.');
-    }
     const loginRes = await apiRequest<{ access_token: string; user: User }>(
       '/auth/login',
       {
@@ -523,6 +520,7 @@ export function App() {
         body: JSON.stringify(credentials),
       }
     );
+    void checkHealth();
     setToken(loginRes.access_token);
     setUser(loginRes.user);
     localStorage.setItem('devnest_token', loginRes.access_token);
@@ -540,9 +538,6 @@ export function App() {
     password: string;
     confirm_password?: string;
   }) => {
-    if (!online) {
-      throw new Error('Backend server is unreachable. Start the API server on port 8000.');
-    }
     await apiRequest('/auth/register', {
       method: 'POST',
       body: JSON.stringify(data),
@@ -557,6 +552,7 @@ export function App() {
         }),
       }
     );
+    void checkHealth();
     setToken(loginRes.access_token);
     setUser(loginRes.user);
     localStorage.setItem('devnest_token', loginRes.access_token);
@@ -567,29 +563,27 @@ export function App() {
   };
 
   const handleRequestPasswordReset = async (email: string) => {
-    if (!online) {
-      throw new Error('Backend server is unreachable. Start the API server on port 8000.');
-    }
-    return apiRequest<{ message: string; delivery_mode?: string }>(
+    const res = await apiRequest<{ message: string; delivery_mode?: string }>(
       '/auth/forgot-password',
       {
         method: 'POST',
         body: JSON.stringify({ email }),
       }
     );
+    void checkHealth();
+    return res;
   };
 
   const handleVerifyResetToken = async (resetToken: string) => {
-    if (!online) {
-      throw new Error('Backend server is unreachable. Start the API server on port 8000.');
-    }
-    return apiRequest<{ valid: boolean; expires_at?: string }>(
+    const res = await apiRequest<{ valid: boolean; expires_at?: string }>(
       '/auth/verify-reset-token',
       {
         method: 'POST',
         body: JSON.stringify({ token: resetToken }),
       }
     );
+    void checkHealth();
+    return res;
   };
 
   const handleResetPassword = async (data: {
@@ -597,9 +591,6 @@ export function App() {
     password: string;
     confirm_password: string;
   }) => {
-    if (!online) {
-      throw new Error('Backend server is unreachable. Start the API server on port 8000.');
-    }
     const res = await apiRequest<{ message: string }>(
       '/auth/reset-password',
       {
@@ -607,6 +598,7 @@ export function App() {
         body: JSON.stringify(data),
       }
     );
+    void checkHealth();
     setResetTokenParam('');
     notify('Password updated successfully');
     return res;
@@ -633,8 +625,8 @@ export function App() {
   // ---- Domain Handlers ----
 
   const requireBackend = () => {
-    if (!online || !token) {
-      notify('Backend API is offline or session expired.');
+    if (!token) {
+      notify('Session expired. Please sign in again.');
       return false;
     }
     return true;

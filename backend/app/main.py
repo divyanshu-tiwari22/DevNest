@@ -64,7 +64,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         settings_getter=lambda: container.settings,
     )
 
-    explicit_origins = [resolved_settings.frontend_url] if resolved_settings.frontend_url else []
+    explicit_origins = [
+        origin.strip().rstrip("/")
+        for origin in (resolved_settings.frontend_url or "").split(",")
+        if origin.strip()
+    ]
     app.add_middleware(
         CORSMiddleware,
         allow_origins=explicit_origins,

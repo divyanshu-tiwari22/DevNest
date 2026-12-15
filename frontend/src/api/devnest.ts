@@ -318,7 +318,9 @@ export class ApiError extends Error {
   }
 }
 
-const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:8000';
+export const API_BASE = (import.meta.env.VITE_API_URL || 'http://localhost:8000')
+  .trim()
+  .replace(/\/+$/, '');
 
 export async function apiRequest<T>(
   path: string,
@@ -333,10 +335,18 @@ export async function apiRequest<T>(
     headers['Authorization'] = `Bearer ${token}`;
   }
 
-  const res = await fetch(`${API_BASE}${path}`, {
-    ...options,
-    headers,
-  });
+  let res: Response;
+  try {
+    res = await fetch(`${API_BASE}${path}`, {
+      ...options,
+      headers,
+    });
+  } catch {
+    throw new ApiError(
+      `Backend server (${API_BASE}) is unreachable. Check VITE_API_URL, CORS (FRONTEND_URL), or wait if the server is waking up.`,
+      0
+    );
+  }
 
   if (!res.ok) {
     let errDetail = `HTTP ${res.status}`;
