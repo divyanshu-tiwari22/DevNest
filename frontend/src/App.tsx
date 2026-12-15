@@ -5,6 +5,7 @@ import {
   type User,
   type Organization,
   type Repository,
+  type CommitItem,
   type Issue,
   type PullRequest,
   type InboxItem,
@@ -333,6 +334,7 @@ export function App() {
   const [members, setMembers] = useState<Member[]>([]);
   const [repos, setRepos] = useState<Repository[]>([]);
   const [selectedRepoId, setSelectedRepoId] = useState<number>(0);
+  const [repoCommits, setRepoCommits] = useState<CommitItem[]>([]);
   const [issues, setIssues] = useState<Issue[]>([]);
   const [prs, setPrs] = useState<PullRequest[]>([]);
   const [inbox, setInbox] = useState<InboxItem[]>([]);
@@ -437,6 +439,7 @@ export function App() {
           );
         } else {
           setSelectedRepoId(0);
+          setRepoCommits([]);
           setIssues([]);
           setPrs([]);
           setAnalytics(createEmptyAnalytics());
@@ -458,31 +461,36 @@ export function App() {
   );
 
   useEffect(() => {
-    if (!online || !token || effectiveView !== 'app') return;
+    if (!token || effectiveView !== 'app') return;
     const timer = setTimeout(() => {
       void syncWithBackend();
     }, 0);
     return () => clearTimeout(timer);
-  }, [online, token, effectiveView, syncWithBackend]);
+  }, [token, effectiveView, syncWithBackend]);
 
-  // Load repository issues, PRs, and analytics whenever selectedRepoId changes
+  // Load repository commits, issues, PRs, and analytics whenever selectedRepoId changes
   useEffect(() => {
     const selectedRepo = repos.find((r) => r.id === selectedRepoId) || repos[0];
-    if (!selectedRepo || !online || !token) {
+    if (!selectedRepo || !token) {
       return;
     }
 
     let cancelled = false;
     (async () => {
       try {
-        const [issRes, prRes, anaRes] = await Promise.all([
+        const [commitRes, issRes, prRes, anaRes] = await Promise.all([
+          apiRequest<{ items: CommitItem[] }>(
+            `/repositories/${selectedRepo.id}/commits?limit=40`,
+            {},
+            token
+          ),
           apiRequest<{ items: Issue[] }>(
             `/repositories/${selectedRepo.id}/issues`,
             {},
             token
           ),
           apiRequest<{ items: PullRequest[] }>(
-            `/repositories/${selectedRepo.id}/pull-requests`,
+            `/repositories/${selectedRepo.id}/pulls`,
             {},
             token
           ),
@@ -493,6 +501,7 @@ export function App() {
           ),
         ]);
         if (cancelled) return;
+        setRepoCommits(commitRes.items || []);
         setIssues(issRes.items || []);
         setPrs(prRes.items || []);
         setAnalytics(anaRes);
@@ -502,13 +511,14 @@ export function App() {
           clearExpiredSession();
           return;
         }
+        setRepoCommits([]);
         setAnalytics(createEmptyAnalytics(selectedRepo));
       }
     })();
     return () => {
       cancelled = true;
     };
-  }, [selectedRepoId, repos, online, token, clearExpiredSession]);
+  }, [selectedRepoId, repos, token, clearExpiredSession]);
 
   // ---- Auth Handlers ----
 
@@ -724,12 +734,23 @@ export function App() {
 
   const handleImportGitHubRepos = async (githubUsername?: string) => {
     if (!requireBackend()) return;
+    const targetUsername = (
+      githubUsername !== undefined ? githubUsername : user?.github_username || ''
+    ).trim();
+    if (!targetUsername && !user?.has_github_token) {
+      const msg = 'Enter a GitHub username to import repositories.';
+      notify(msg);
+      throw new Error(msg);
+    }
+
     setLoadingSync(true);
     try {
       const res = await apiRequest<{
         github_username: string;
         imported_count: number;
         updated_count: number;
+        imported?: Repository[];
+        updated?: Repository[];
         errors: Array<{ full_name: string; detail: string }>;
       }>(
         '/repositories/import-github',
@@ -737,11 +758,15 @@ export function App() {
           method: 'POST',
           body: JSON.stringify({
             org_id: activeOrg.id,
-            github_username: githubUsername || user?.github_username || user?.username || '',
+            github_username: targetUsername,
           }),
         },
         token
       );
+      const firstRepo = res.imported?.[0] || res.updated?.[0];
+      if (firstRepo) {
+        setSelectedRepoId(firstRepo.id);
+      }
       await syncWithBackend(token, true);
       const errNote = res.errors && res.errors.length > 0 ? ` (${res.errors.length} failed)` : '';
       notify(
@@ -749,6 +774,7 @@ export function App() {
       );
     } catch (err: unknown) {
       notify(err instanceof Error ? err.message : 'GitHub import failed');
+      throw err;
     } finally {
       setLoadingSync(false);
     }
@@ -758,13 +784,20 @@ export function App() {
     if (!requireBackend()) return;
     setLoadingSync(true);
     try {
-      const res = await apiRequest<{ message: string; job: JobRun }>(
+      const res = await apiRequest<{
+        repository?: Repository;
+        commits_synced?: number;
+        pulls_synced?: number;
+        issues_synced?: number;
+      }>(
         `/repositories/${repo.id}/sync?immediate=true`,
         { method: 'POST' },
         token
       );
       await syncWithBackend(token, true);
-      notify(res.message);
+      notify(
+        `Synced ${res.repository?.full_name || repo.full_name} (${res.commits_synced ?? 0} commits, ${res.pulls_synced ?? 0} PRs, ${res.issues_synced ?? 0} issues)`
+      );
     } catch (err: unknown) {
       notify(err instanceof Error ? err.message : `Failed to sync ${repo.full_name}`);
     } finally {
@@ -989,6 +1022,7 @@ export function App() {
   };
 
   const hasActiveRepo = repos.length > 0;
+  const displayedCommits = hasActiveRepo ? repoCommits : [];
   const displayedIssues = hasActiveRepo ? issues : [];
   const displayedPrs = hasActiveRepo ? prs : [];
   const displayedAnalytics = hasActiveRepo ? analytics : createEmptyAnalytics();
@@ -1044,6 +1078,7 @@ export function App() {
           repos={repos}
           selectedRepoId={selectedRepoId}
           onSelectRepoId={setSelectedRepoId}
+          repoCommits={displayedCommits}
           issues={displayedIssues}
           prs={displayedPrs}
           inbox={inbox}

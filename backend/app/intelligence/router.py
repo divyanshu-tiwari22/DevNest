@@ -2,12 +2,14 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Depends, Query
 from fastapi.responses import JSONResponse
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.container import AppContainer, get_container, get_current_user, get_db
 from app.core.exceptions import NotFoundError
 from app.core.validation import parse_positive_id
-from app.models.models import Issue, Repository, User
+from app.models.models import Issue, OrganizationMember, Repository, User
+from app.workspace.service import invalidate_org_dashboard_caches
 from app.schemas.dtos import (
     CacheStatsDto,
     DashboardResponse,
@@ -106,6 +108,31 @@ def update_inbox_item(
     )
 
 
+@router.post("/inbox/recompute", response_model=InboxListResponse)
+def recompute_inbox(
+    current_user: User = Depends(get_current_user),
+    container: AppContainer = Depends(get_container),
+    db: Session = Depends(get_db),
+) -> InboxListResponse:
+    """Recompute Priority Inbox signals across all organizations the user belongs to."""
+    org_ids = list(
+        db.scalars(
+            select(OrganizationMember.org_id).where(
+                OrganizationMember.user_id == current_user.id
+            )
+        ).all()
+    )
+    if not org_ids:
+        org = container.workspace_service.ensure_user_workspace(db, current_user)
+        org_ids = [org.id]
+    for oid in org_ids:
+        container.inbox_scoring.recompute_developer_inbox(db, current_user.id, oid)
+        invalidate_org_dashboard_caches(db, container.cache, oid)
+    return container.inbox_notification_service.list_inbox(
+        db, current_user.id, status="all", signal_type="all"
+    )
+
+
 @router.get("/notifications", response_model=NotificationListResponse)
 def list_notifications(
     limit: int = Query(default=30, ge=1, le=100),
@@ -120,6 +147,11 @@ def list_notifications(
 
 
 @router.patch("/notifications/{notif_id}/read", response_model=NotificationResponse)
+@router.post(
+    "/notifications/{notif_id}/read",
+    response_model=NotificationResponse,
+    include_in_schema=False,
+)
 def mark_notification_read(
     notif_id: str,
     current_user: User = Depends(get_current_user),
@@ -134,6 +166,7 @@ def mark_notification_read(
 
 
 @router.post("/notifications/read-all")
+@router.post("/notifications/mark-all-read", include_in_schema=False)
 def mark_all_notifications_read(
     current_user: User = Depends(get_current_user),
     container: AppContainer = Depends(get_container),

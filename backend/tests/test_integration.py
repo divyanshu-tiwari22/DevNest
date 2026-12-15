@@ -502,13 +502,49 @@ def test_rbac_github_sync_cache_webhooks_and_dlq_worker(tmp_path: Path) -> None:
         assert gh_status.status_code == 200
         assert gh_status.json()["profile"]["login"] == "octocat"
 
+        # PATCH /auth/me alias updates profile + github_username
+        me_patch = client.patch(
+            "/auth/me",
+            json={"name": "Owner Updated", "github_username": "octocat"},
+            headers=owner_headers,
+        )
+        assert me_patch.status_code == 200
+        assert me_patch.json()["name"] == "Owner Updated"
+
+        # Direct @username import normalizes handle and imports repos
         gh_import = client.post(
             "/repositories/import-github",
-            json={"org_id": org_id, "github_username": "octocat"},
+            json={"org_id": org_id, "github_username": "@octocat"},
             headers=owner_headers,
         )
         assert gh_import.status_code == 200
+        assert gh_import.json()["github_username"] == "octocat"
         assert gh_import.json()["updated_count"] == 1
+
+        # Frontend alias routes work cleanly
+        assert (
+            client.get(
+                f"/repositories/{repo_id}/pull-requests", headers=owner_headers
+            ).status_code
+            == 200
+        )
+        assert (
+            client.patch(
+                f"/repositories/{repo_id}/issues/{issue_id}",
+                json={"state": "closed"},
+                headers=owner_headers,
+            ).status_code
+            == 200
+        )
+        assert client.post("/inbox/recompute", headers=owner_headers).status_code == 200
+        sim_res = client.post(
+            "/webhooks/github/simulate",
+            json={"repo_id": repo_id, "event_type": "workflow_run", "title": "CI pass"},
+            headers=owner_headers,
+        )
+        assert sim_res.status_code == 202
+        assert "signature" in sim_res.json()
+        assert "message" in sim_res.json()
 
         # Webhook HMAC-SHA256 + idempotency + worker execution
         wh_payload = json.dumps(

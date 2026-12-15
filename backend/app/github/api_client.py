@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -10,6 +11,22 @@ import httpx
 from app.core.config import Settings
 
 logger = logging.getLogger(__name__)
+
+_GITHUB_USER_URL_RE = re.compile(
+    r"^https?://(?:www\.)?github\.com/([A-Za-z0-9-]+)(?:/.*)?$", re.IGNORECASE
+)
+
+
+def normalize_github_username(raw: str | None) -> str:
+    """Normalize a GitHub handle from `@user`, `user`, or `https://github.com/user`."""
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        return ""
+    match = _GITHUB_USER_URL_RE.match(cleaned)
+    if match:
+        cleaned = match.group(1)
+    cleaned = cleaned.lstrip("@").strip().strip("/")
+    return cleaned
 
 
 @dataclass(frozen=True)
@@ -137,34 +154,57 @@ class GitHubApiClient:
                 return [item for item in runs if isinstance(item, dict)]
         return []
 
-    def fetch_user_profile(
+    def fetch_user_profile_result(
         self, username: str | None, token: str | None = None
-    ) -> dict[str, Any] | None:
-        cleaned = (username or "").strip()
+    ) -> tuple[int, dict[str, Any] | None, str]:
+        cleaned = normalize_github_username(username)
         if cleaned:
             url = f"{self._BASE_URL}/users/{cleaned}"
         elif self.resolve_token(token):
             url = f"{self._BASE_URL}/user"
         else:
-            return None
+            return 0, None, ""
 
         status, data = self.get_json(url, token)
         if status == 200 and isinstance(data, dict) and data.get("login"):
-            return data
-        return None
+            return 200, data, ""
+        err_msg = (
+            str(data.get("message") or "")
+            if isinstance(data, dict)
+            else ""
+        )
+        return status, None, err_msg
+
+    def fetch_user_profile(
+        self, username: str | None, token: str | None = None
+    ) -> dict[str, Any] | None:
+        _, profile, _ = self.fetch_user_profile_result(username, token)
+        return profile
+
+    def fetch_user_repos_result(
+        self, username: str | None, token: str | None = None
+    ) -> tuple[int, list[dict[str, Any]], str]:
+        resolved_token = self.resolve_token(token)
+        cleaned = normalize_github_username(username)
+        if resolved_token and not cleaned:
+            url = f"{self._BASE_URL}/user/repos?per_page=100&sort=updated"
+        elif cleaned:
+            url = f"{self._BASE_URL}/users/{cleaned}/repos?per_page=100&sort=updated"
+        else:
+            return 0, [], ""
+
+        status, data = self.get_json(url, token)
+        if status == 200 and isinstance(data, list):
+            return 200, [item for item in data if isinstance(item, dict)], ""
+        err_msg = (
+            str(data.get("message") or "")
+            if isinstance(data, dict)
+            else ""
+        )
+        return status, [], err_msg
 
     def fetch_user_repos(
         self, username: str | None, token: str | None = None
     ) -> list[dict[str, Any]]:
-        resolved_token = self.resolve_token(token)
-        if resolved_token and not (username or "").strip():
-            url = f"{self._BASE_URL}/user/repos?per_page=50&sort=updated"
-        elif (username or "").strip():
-            url = f"{self._BASE_URL}/users/{username.strip()}/repos?per_page=50&sort=updated"
-        else:
-            return []
-
-        status, data = self.get_json(url, token)
-        if status == 200 and isinstance(data, list):
-            return [item for item in data if isinstance(item, dict)]
-        return []
+        _, repos, _ = self.fetch_user_repos_result(username, token)
+        return repos

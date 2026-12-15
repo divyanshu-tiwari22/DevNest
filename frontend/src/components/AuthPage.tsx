@@ -541,7 +541,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({
                     type="text"
                     autoComplete="name"
                     className={`auth-input ${nameErr ? 'invalid' : ''}`}
-                    placeholder="e.g. Divyanshu Tiwari"
+                    placeholder="e.g. Demo Engineer"
                     value={effectiveValues.name}
                     onChange={(e) => handleFieldChange('name', e.target.value)}
                     onBlur={() => handleFieldBlur('name')}
@@ -559,7 +559,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({
                     type="text"
                     autoComplete="off"
                     className={`auth-input ${githubErr ? 'invalid' : ''}`}
-                    placeholder="e.g. divyanshu-tiwari22"
+                    placeholder="e.g. devnest-demo"
                     value={effectiveValues.github_username}
                     onChange={(e) => handleFieldChange('github_username', e.target.value)}
                     onBlur={() => handleFieldBlur('github_username')}
@@ -584,7 +584,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({
                   placeholder={
                     mode === 'login'
                       ? 'username or email@example.com'
-                      : 'e.g. divyanshu-tiwari22'
+                      : 'e.g. devnest-demo'
                   }
                   value={effectiveValues.username}
                   onChange={(e) => handleFieldChange('username', e.target.value)}

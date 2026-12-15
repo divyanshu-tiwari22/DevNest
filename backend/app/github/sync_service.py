@@ -15,7 +15,7 @@ from app.core.exceptions import (
     UnprocessableEntityError,
 )
 from app.github.ai_classifier import IssueAiClassifier
-from app.github.api_client import GitHubApiClient
+from app.github.api_client import GitHubApiClient, normalize_github_username
 from app.github.local_git import LocalGitService
 from app.github.repo_parser import deterministic_fallback_id, parse_repo_input
 from app.intelligence.inbox_scoring import InboxScoringService
@@ -785,7 +785,8 @@ class GitHubSyncService:
         self, db: Session, user: User, req: GitHubImportRequest
     ) -> ImportGitHubResponse:
         self._workspace.require_membership_forbidden(db, req.org_id, user.id)
-        gh_username = (req.github_username or user.github_username or "").strip()
+        explicit_handle = normalize_github_username(req.github_username)
+        gh_username = explicit_handle or normalize_github_username(user.github_username)
         token = (
             (req.github_token or "").strip()
             or (user.github_token or "").strip()
@@ -797,7 +798,9 @@ class GitHubSyncService:
                 "Provide a GitHub username or personal access token to import repositories"
             )
 
-        remote_profile = self._api.fetch_user_profile(gh_username or None, token)
+        prof_status, remote_profile, prof_err = self._api.fetch_user_profile_result(
+            gh_username or None, token
+        )
         profile_dto: GitHubProfileDto | None = None
         if remote_profile is not None:
             gh_username = str(remote_profile.get("login") or gh_username)
@@ -812,58 +815,98 @@ class GitHubSyncService:
                 following=int(remote_profile.get("following") or 0),
                 updated_at=remote_profile.get("updated_at"),
             )
-            if not user.github_username and gh_username:
-                user.github_username = gh_username
-                if not user.avatar_url and profile_dto.avatar_url:
-                    user.avatar_url = profile_dto.avatar_url
-                db.commit()
 
-        remote_repos = self._api.fetch_user_repos(gh_username or None, token)
+        repos_status, remote_repos, repos_err = self._api.fetch_user_repos_result(
+            gh_username or None, token
+        )
+
+        if prof_status == 404 or repos_status == 404:
+            raise BadRequestError(
+                f"GitHub user '{gh_username}' was not found on GitHub"
+            )
+        if prof_status == 401 or repos_status == 401:
+            raise BadRequestError(
+                "GitHub Personal Access Token was rejected (401 Unauthorized)"
+            )
+        if prof_status in (403, 429) or repos_status in (403, 429):
+            detail = repos_err or prof_err or "rate limit reached"
+            raise BadRequestError(
+                f"GitHub API rate limit exceeded ({detail}). Add a GitHub Personal Access Token in Project Settings or retry shortly."
+            )
         if not remote_repos and remote_profile is None:
             raise BadRequestError(
                 f"Unable to fetch repositories for GitHub account '{gh_username or 'authenticated user'}'"
             )
 
+        if gh_username and (explicit_handle or not user.github_username):
+            user.github_username = gh_username
+            if profile_dto and profile_dto.avatar_url and (
+                not user.avatar_url or "github.com/" in user.avatar_url or "githubusercontent.com/" in user.avatar_url
+            ):
+                user.avatar_url = profile_dto.avatar_url
+            db.commit()
+            db.refresh(user)
+
         imported: list[RepositoryResponse] = []
         updated: list[RepositoryResponse] = []
         errors: list[ImportErrorDto] = []
 
-        existing_full_names = {
-            r.full_name.lower()
+        existing_by_name = {
+            r.full_name.lower(): r
             for r in db.scalars(
                 select(Repository).where(Repository.org_id == req.org_id)
             ).all()
         }
 
-        for item in remote_repos[:20]:
-            if item.get("archived"):
-                continue
+        non_archived = [
+            item
+            for item in remote_repos
+            if not item.get("archived") and "/" in str(item.get("full_name") or "")
+        ][:50]
+
+        # Full REST sync consumes 5 requests/repo, so cap unauthenticated deep-syncs to 5
+        # and still import all remaining repositories immediately using listing metadata.
+        deep_sync_limit = 15 if token else 5
+
+        for idx, item in enumerate(non_archived):
             full_name = str(item.get("full_name") or "").strip()
-            if not full_name or "/" not in full_name:
-                continue
-            was_existing = full_name.lower() in existing_full_names
+            was_existing = full_name.lower() in existing_by_name
             try:
                 parsed = parse_repo_input(full_name)
-                result = self._sync_repository_into_org(
-                    db=db,
-                    user_id=user.id,
-                    org_id=req.org_id,
-                    full_name=parsed.full_name,
-                    owner=parsed.owner,
-                    name=parsed.name,
-                    html_url=str(item.get("html_url") or parsed.html_url),
-                    fallback_description=str(item.get("description") or ""),
-                    fallback_language=str(item.get("language") or ""),
-                    importance=18,
-                    token=token,
-                )
-                if was_existing:
-                    updated.append(result.repository)
+                if idx < deep_sync_limit:
+                    result = self._sync_repository_into_org(
+                        db=db,
+                        user_id=user.id,
+                        org_id=req.org_id,
+                        full_name=parsed.full_name,
+                        owner=parsed.owner,
+                        name=parsed.name,
+                        html_url=str(item.get("html_url") or parsed.html_url),
+                        fallback_description=str(item.get("description") or ""),
+                        fallback_language=str(item.get("language") or ""),
+                        importance=18,
+                        token=token,
+                        existing_repo=existing_by_name.get(full_name.lower()),
+                    )
+                    repo_dto = result.repository
                 else:
-                    imported.append(result.repository)
-                    existing_full_names.add(full_name.lower())
+                    repo_dto = self._upsert_repo_from_listing(
+                        db=db,
+                        org_id=req.org_id,
+                        item=item,
+                        parsed=parsed,
+                        existing_repo=existing_by_name.get(full_name.lower()),
+                    )
+
+                if was_existing:
+                    updated.append(repo_dto)
+                else:
+                    imported.append(repo_dto)
             except Exception as exc:
                 errors.append(ImportErrorDto(full_name=full_name, detail=str(exc)))
+
+        self._inbox_scoring.recompute_developer_inbox(db, user.id, req.org_id)
+        invalidate_org_dashboard_caches(db, self._cache, req.org_id)
 
         return ImportGitHubResponse(
             github_username=gh_username,
@@ -874,6 +917,68 @@ class GitHubSyncService:
             updated=updated,
             errors=errors,
         )
+
+    def _upsert_repo_from_listing(
+        self,
+        db: Session,
+        org_id: int,
+        item: dict,
+        parsed,
+        existing_repo: Repository | None = None,
+    ) -> RepositoryResponse:
+        now = datetime.now(timezone.utc)
+        gh_id = int(item.get("id") or 0) or (
+            existing_repo.github_id
+            if existing_repo is not None
+            else deterministic_fallback_id(f"{org_id}:{parsed.full_name.lower()}")
+        )
+        default_project = db.scalars(
+            select(Project).where(Project.org_id == org_id).order_by(Project.id.asc())
+        ).first()
+
+        description = str(item.get("description") or "")[:500]
+        language = str(item.get("language") or "")[:60]
+        default_branch = str(item.get("default_branch") or "main")[:80]
+        html_url = str(item.get("html_url") or parsed.html_url)[:500]
+        stars = int(item.get("stargazers_count") or 0)
+        open_issues = int(item.get("open_issues_count") or 0)
+
+        repo = existing_repo
+        if repo is None:
+            repo = Repository(
+                github_id=gh_id,
+                org_id=org_id,
+                project_id=default_project.id if default_project else None,
+                full_name=parsed.full_name,
+                name=parsed.name,
+                owner=parsed.owner,
+                description=description,
+                default_branch=default_branch,
+                html_url=html_url,
+                language=language,
+                stars=stars,
+                open_issues_count=open_issues,
+                open_prs_count=0,
+                ci_reliability=100.0,
+                importance=18,
+                last_synced_at=now,
+            )
+            db.add(repo)
+        else:
+            repo.github_id = gh_id
+            if description:
+                repo.description = description
+            if language:
+                repo.language = language
+            repo.default_branch = default_branch or repo.default_branch
+            repo.html_url = html_url or repo.html_url
+            repo.stars = stars
+            if repo.last_synced_at is None:
+                repo.last_synced_at = now
+
+        db.commit()
+        db.refresh(repo)
+        return RepositoryResponse.model_validate(repo)
 
     def delete_repository(
         self, db: Session, repo_id: int, current_user_id: int
@@ -1017,10 +1122,13 @@ class GitHubSyncService:
         issue_id: int,
         current_user_id: int,
         req: IssueUpdateRequest,
+        expected_repo_id: int | None = None,
     ) -> IssueResponse:
         issue = db.get(Issue, issue_id)
         if issue is None:
             raise NotFoundError("Issue not found")
+        if expected_repo_id is not None and issue.repo_id != expected_repo_id:
+            raise NotFoundError("Issue not found in repository")
         repo = self.get_repository_for_user(db, issue.repo_id, current_user_id)
         now = datetime.now(timezone.utc)
 

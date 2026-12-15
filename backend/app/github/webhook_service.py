@@ -195,13 +195,23 @@ class WebhookService:
         sig = compute_webhook_signature(
             raw_body, self._settings.github_webhook_secret
         )
-        return self.receive_github_webhook(
+        status_code, result = self.receive_github_webhook(
             db=db,
             raw_body=raw_body,
             event_type=event_type,
             delivery_id=delivery_id,
             signature_header=sig,
         )
+        result["signature"] = sig
+        if result.get("idempotent"):
+            result["message"] = (
+                f"Duplicate delivery {result.get('delivery_id')} ignored cleanly (idempotent)"
+            )
+        else:
+            result["message"] = (
+                f"Simulated {event_type} webhook accepted (delivery {result.get('delivery_id')})"
+            )
+        return status_code, result
 
     def list_events(
         self,

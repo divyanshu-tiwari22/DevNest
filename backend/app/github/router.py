@@ -145,7 +145,33 @@ def update_issue(
     return container.sync_service.update_issue(db, parsed_id, current_user.id, req)
 
 
+@router.patch(
+    "/repositories/{repo_id}/issues/{issue_id}",
+    response_model=IssueResponse,
+    include_in_schema=False,
+)
+def update_repo_issue(
+    repo_id: str,
+    issue_id: str,
+    req: IssueUpdateRequest,
+    current_user: User = Depends(get_current_user),
+    container: AppContainer = Depends(get_container),
+    db: Session = Depends(get_db),
+) -> IssueResponse:
+    """Repository-scoped alias for updating an issue."""
+    parsed_repo_id = parse_positive_id(repo_id, "repository ID")
+    parsed_issue_id = parse_positive_id(issue_id, "issue ID")
+    return container.sync_service.update_issue(
+        db, parsed_issue_id, current_user.id, req, expected_repo_id=parsed_repo_id
+    )
+
+
 @router.get("/repositories/{repo_id}/pulls", response_model=PullRequestsResponse)
+@router.get(
+    "/repositories/{repo_id}/pull-requests",
+    response_model=PullRequestsResponse,
+    include_in_schema=False,
+)
 def list_pulls(
     repo_id: str,
     state: str = Query(default="all"),
@@ -182,6 +208,7 @@ async def receive_github_webhook(
 
 
 @router.post("/webhooks/simulate")
+@router.post("/webhooks/github/simulate", include_in_schema=False)
 def simulate_webhook(
     req: WebhookSimulateRequest,
     current_user: User = Depends(get_current_user),

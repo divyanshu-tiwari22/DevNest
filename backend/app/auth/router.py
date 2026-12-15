@@ -120,10 +120,32 @@ def auth_me(current_user: User = Depends(get_current_user)) -> UserResponse:
     return UserResponse.model_validate(current_user)
 
 
+@router.patch("/auth/me", response_model=UserResponse)
+def update_auth_me(
+    req: UserUpdateRequest,
+    current_user: User = Depends(get_current_user),
+    container: AppContainer = Depends(get_container),
+    db: Session = Depends(get_db),
+) -> UserResponse:
+    """Update the authenticated user's own profile or GitHub credentials."""
+    return container.user_service.update_user(db, current_user.id, req, current_user)
+
+
 @router.get("/me", response_model=UserResponse)
 def me(current_user: User = Depends(get_current_user)) -> UserResponse:
     """Alias returning the authenticated user's profile."""
     return UserResponse.model_validate(current_user)
+
+
+@router.patch("/me", response_model=UserResponse, include_in_schema=False)
+def update_me(
+    req: UserUpdateRequest,
+    current_user: User = Depends(get_current_user),
+    container: AppContainer = Depends(get_container),
+    db: Session = Depends(get_db),
+) -> UserResponse:
+    """Alias updating the authenticated user's profile."""
+    return container.user_service.update_user(db, current_user.id, req, current_user)
 
 
 @router.post("/users", response_model=UserResponse, status_code=201)
